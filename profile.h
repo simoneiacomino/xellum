@@ -56,6 +56,7 @@ typedef struct {
 } profile_render;
 
 profile_status profile_open(profile **out, const xe_engine *engine);
+profile_status profile_open_mellum_chat(profile **out, const xe_engine *engine);
 void profile_close(profile *p);
 const char *profile_model(const profile *p);
 

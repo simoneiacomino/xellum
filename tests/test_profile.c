@@ -104,6 +104,31 @@ static void collect(profile *p, const sequence *seq, collected *out) {
     collect_open(p, seq, out, 0);
 }
 
+static int check_mellum_chat(xe_engine *e) {
+    profile *p = NULL;
+    CHECK(profile_open_mellum_chat(&p, e) == PROFILE_OK);
+    if (!p) return 1;
+    profile_render render;
+    CHECK(profile_render_system(p, NULL, NULL, 0, 0, &render) == PROFILE_OK);
+    CHECK(render.render_length == 0 && render.token_count == 0);
+    CHECK(profile_render_user(p, "Prima riga  42", PROFILE_TURN_PADDED, &render) == PROFILE_OK);
+    check_render(&render, "<|im_start|>user\nPrima riga  42<|im_end|>\n", __LINE__);
+    const int32_t expected[] = {27, 1397, 233, 3941, 12917, 10712, 99, 307, 54, 52, 28, 233};
+    CHECK(render.token_count == sizeof expected / sizeof *expected &&
+          memcmp(render.tokens, expected, sizeof expected) == 0);
+    CHECK(profile_render_reply_open(p, PROFILE_TURN_PADDED, 0, 0, &render) == PROFILE_OK);
+    check_render(&render, "<|im_start|>assistant\n", __LINE__);
+    const int32_t reply[] = {27, 8091, 233};
+    CHECK(render.token_count == 3 && memcmp(render.tokens, reply, sizeof reply) == 0);
+    CHECK(profile_render_user(p, "  E poi?", PROFILE_TURN_BARE, &render) == PROFILE_OK);
+    check_render(&render, "\n<|im_start|>user\n  E poi?<|im_end|>\n", __LINE__);
+    CHECK(profile_render_user(p, "  E poi?", PROFILE_TURN_OPEN, &render) == PROFILE_OK);
+    check_render(&render, "<|im_end|>\n<|im_start|>user\n  E poi?<|im_end|>\n", __LINE__);
+    profile_close(p);
+    xe_engine_close(e);
+    return failures != 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2 || !argv[1][0]) {
         fprintf(stderr, "usage: %s <model.gguf>\n", argv[0]);
@@ -111,6 +136,7 @@ int main(int argc, char **argv) {
     }
     const char *model = argv[1];
     xe_engine *e = xe_engine_open_vocab(model);
+    if (xe_engine_is_mellum(e)) return check_mellum_chat(e);
     profile *p = NULL;
     CHECK(profile_open(&p, e) == PROFILE_OK);
     if (!p) return 1;

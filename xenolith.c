@@ -7,6 +7,8 @@
 #include "vision_encoder.h"
 #include "format.h"
 #include "cpu_topology.h"
+#include "mellum_dims.h"
+#include "mellum_unicode.h"
 
 #include <errno.h>
 #include <cpuid.h>
@@ -17,6 +19,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdbool.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -94,6 +97,7 @@ size_t xe_test_output_calls;
 #define XE_TOK_HASH 524288
 #define XE_MERGE_HASH 1048576
 #define XE_TT_NORMAL 1
+#define XE_TT_USER_DEFINED 4
 #define XE_TT_BYTE 6
 #define XE_CHANNEL_BEGIN_ID 100
 #define XE_CHANNEL_END_ID 101
@@ -273,7 +277,27 @@ typedef struct {
     xe_vision_gpu vision;
 } xe_gpu;
 
+enum { XE_MELLUM_TENSORS = 3 + 12 * XE_MELLUM_LAYERS };
+
+typedef struct {
+    const uint8_t *q, *k, *v, *o, *gate, *up, *down;
+    const float *attn_norm, *q_norm, *k_norm, *ffn_norm, *router;
+} xe_mellum_layer;
+
+typedef struct {
+    const uint8_t *embedding, *output;
+    const float *out_norm;
+    xe_mellum_layer layers[XE_MELLUM_LAYERS];
+    struct xe_mellum_gpu *gpu;
+    bool prepacked;
+    void *storage[XE_MELLUM_TENSORS];
+} xe_mellum_model;
+
+static void xe_mellum_gpu_init(xe_engine *e, int xmx);
+static void xe_mellum_gpu_free(xe_engine *e);
+
 struct xe_engine {
+    xe_mellum_model *mellum;
     int context;
     xe_vision_model vision_model;
     void *vision_weights;
@@ -308,6 +332,7 @@ struct xe_engine {
     xe_str *tok_piece;
     int32_t *tok_hash;
     xe_merge *tok_merge;
+    uint8_t tok_byte_by_codepoint[324];
     uint32_t tok_max_piece;
     double tok_build_seconds;
     int vocab_only;
@@ -370,6 +395,7 @@ static void xe_visual_context_release(xe_visual_context *v) {
 static int xe_session_rewind_input(xe_session *s, int position);
 
 struct xe_session {
+    struct xe_mellum_cpu *mellum_cpu;
     xe_engine *engine;
     xe_layer_observer layer_observer;
     void *layer_observer_user;
@@ -464,7 +490,7 @@ static void xe_ze_check(const char *operation, ze_result_t result) {
     if (result != ZE_RESULT_SUCCESS) xe_ze_fatal(operation, result);
 }
 
-static void *xe_alloc(const xe_engine *e, size_t n, xe_mem_kind kind) {
+static void *xe_alloc_impl(const xe_engine *e, size_t n, xe_mem_kind kind, bool optional) {
 #ifdef XE_TEST_ALLOC
     extern size_t xe_test_allocations;
     xe_test_allocations++;
@@ -501,6 +527,8 @@ static void *xe_alloc(const xe_engine *e, size_t n, xe_mem_kind kind) {
         else if (e->gpu.relaxed_limits == XE_RELAXED_EXT)
             device_desc.pNext = &relaxed_ext;
 #endif
+        else if (optional)
+            return NULL;
         else
             xe_fatal("shared allocation of %zu bytes exceeds device limit %llu; "
                      "driver does not support relaxed allocation limits",
@@ -509,12 +537,20 @@ static void *xe_alloc(const xe_engine *e, size_t n, xe_mem_kind kind) {
     void *p = NULL;
     ze_result_t result = zeMemAllocShared(e->gpu.context, &device_desc, &host_desc,
                                         rounded, 64, e->gpu.device, &p);
+    if (optional && (result == ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY ||
+                     result == ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY ||
+                     result == ZE_RESULT_ERROR_UNSUPPORTED_SIZE))
+        return NULL;
     if (result != ZE_RESULT_SUCCESS)
         xe_fatal("zeMemAllocShared failed: 0x%x allocating %zu bytes "
                  "(device limit %llu, relaxed limits %s)", result, rounded,
                  (unsigned long long)e->gpu.max_mem_alloc_size,
                  device_desc.pNext ? "enabled" : "disabled");
     return p;
+}
+
+static void *xe_alloc(const xe_engine *e, size_t n, xe_mem_kind kind) {
+    return xe_alloc_impl(e, n, kind, false);
 }
 
 static void xe_free(const xe_engine *e, void *p, xe_mem_kind kind) {
@@ -724,6 +760,12 @@ static void xe_gpu_read_extensions(xe_gpu *gpu, xe_gpu_extensions *available) {
     xe_free(NULL, extensions, XE_MEM_HOST);
 }
 
+static int xe_gpu_has_sg16(const ze_device_compute_properties_t *compute) {
+    for (uint32_t i = 0; i < compute->numSubGroupSizes; i++)
+        if (compute->subGroupSizes[i] == 16) return 1;
+    return 0;
+}
+
 static const char *xe_gpu_f16_unavailable(
         const xe_gpu *gpu, const xe_gpu_extensions *extensions,
         ze_device_compute_properties_t *compute, ze_device_fp_flags_t *fp16_flags) {
@@ -764,10 +806,7 @@ static const char *xe_gpu_f16_unavailable(
     } else
 #endif
     if (!(dp.flags & XE_INTEL_DP_FLAG_DPAS)) return "dpas";
-    int subgroup16 = 0;
-    for (uint32_t i = 0; i < compute->numSubGroupSizes; i++)
-        subgroup16 |= compute->subGroupSizes[i] == 16;
-    if (!subgroup16) return "subgroup-16";
+    if (!xe_gpu_has_sg16(compute)) return "subgroup-16";
     if (compute->maxTotalGroupSize < 64 || compute->maxGroupSizeX < 64)
         return "workgroup-64";
     return NULL;
@@ -823,7 +862,7 @@ static ze_kernel_handle_t xe_gpu_load_kernel(ze_module_handle_t module,
     return kernel;
 }
 
-static ze_kernel_handle_t xe_gpu_load_xmx_kernel(ze_module_handle_t module,
+static ze_kernel_handle_t xe_gpu_load_sg16_kernel(ze_module_handle_t module,
                                                  const char *name, uint32_t width) {
     ze_kernel_handle_t kernel = xe_gpu_load_kernel(module, name, width);
     ze_kernel_properties_t properties = {.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES};
@@ -860,25 +899,25 @@ static void xe_gpu_init_f16(xe_engine *e, const char *reason, ze_device_fp_flags
         const unsigned char *end = block_read ? _binary_xenolith_f16_2d_spv_end : _binary_xenolith_f16_spv_end;
         gpu->f16_spv_size = (size_t)(end - gpu->f16_spv);
         gpu->f16_module = xe_gpu_load_module(e, "zeModuleCreate F16 ALL", gpu->f16_spv, end, "", 0);
-        gpu->f16_dense = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_q4_dense", 64);
+        gpu->f16_dense = xe_gpu_load_sg16_kernel(gpu->f16_module, "xe_f16_q4_dense", 64);
         const char *dense_kernel = native_unpack ? "xe_f16_q4_dense_m512_half" : "xe_f16_q4_dense_m512";
-        gpu->f16_dense_m512 = xe_gpu_load_xmx_kernel(gpu->f16_module, dense_kernel, 64);
+        gpu->f16_dense_m512 = xe_gpu_load_sg16_kernel(gpu->f16_module, dense_kernel, 64);
         fprintf(stderr, "XE_QUALITY_DISPATCH dense_m512_kernel=%s\n", dense_kernel);
         const char *tail_kernel = native_unpack ? "xe_f16_q4_dense_tail_half" : "xe_f16_q4_dense_tail";
-        gpu->f16_dense_tail = xe_gpu_load_xmx_kernel(gpu->f16_module, tail_kernel, 64);
-        gpu->f16_grouped = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_q4_descriptors", 64);
-        gpu->f16_args = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_descriptor_args", 64);
-        gpu->f16_gate_up = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_gate_up", 64);
+        gpu->f16_dense_tail = xe_gpu_load_sg16_kernel(gpu->f16_module, tail_kernel, 64);
+        gpu->f16_grouped = xe_gpu_load_sg16_kernel(gpu->f16_module, "xe_f16_q4_descriptors", 64);
+        gpu->f16_args = xe_gpu_load_sg16_kernel(gpu->f16_module, "xe_f16_descriptor_args", 64);
+        gpu->f16_gate_up = xe_gpu_load_sg16_kernel(gpu->f16_module, "xe_f16_gate_up", 64);
         const char *routed_kernel = native_unpack ? "xe_f16_routed_gate_up_half" : "xe_f16_routed_gate_up";
-        gpu->f16_routed_gate_up = xe_gpu_load_xmx_kernel(gpu->f16_module, routed_kernel, 64);
+        gpu->f16_routed_gate_up = xe_gpu_load_sg16_kernel(gpu->f16_module, routed_kernel, 64);
         fprintf(stderr, "XE_QUALITY_DISPATCH routed_gate_up_kernel=%s\n", routed_kernel);
         gpu->f16_expert_tiles = xe_gpu_load_kernel(gpu->f16_module, "xe_f16_expert_tiles", 1);
         const char *down_kernel = native_unpack ? "xe_f16_routed_down_half" : "xe_f16_routed_down";
-        gpu->f16_routed_down = xe_gpu_load_xmx_kernel(gpu->f16_module, down_kernel, 64);
+        gpu->f16_routed_down = xe_gpu_load_sg16_kernel(gpu->f16_module, down_kernel, 64);
         fprintf(stderr, "XE_QUALITY_DISPATCH routed_down_kernel=%s\n", down_kernel);
         if (native_unpack) {
             gpu->f16_dense_block_read = block_read;
-            gpu->f16_dense_slm = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_q4_dense_slm_half", 64);
+            gpu->f16_dense_slm = xe_gpu_load_sg16_kernel(gpu->f16_module, "xe_f16_q4_dense_slm_half", 64);
             fprintf(stderr, "XE_QUALITY_DISPATCH dense_slm_activation=%s\n", block_read ? "block-2d" : "scalar");
         }
         if (block_read && compute->maxTotalGroupSize >= 128 && compute->maxGroupSizeX >= 128 &&
@@ -886,7 +925,7 @@ static void xe_gpu_init_f16(xe_engine *e, const char *reason, ze_device_fp_flags
             gpu->shared_gate_up_module = xe_gpu_load_module(e, "zeModuleCreate shared gate/up",
                     _binary_xenolith_shared_gate_up_spv_start, _binary_xenolith_shared_gate_up_spv_end, "", 1);
             if (gpu->shared_gate_up_module)
-                gpu->f16_shared_gate_up_2d = xe_gpu_load_xmx_kernel(gpu->shared_gate_up_module,
+                gpu->f16_shared_gate_up_2d = xe_gpu_load_sg16_kernel(gpu->shared_gate_up_module,
                         "xe_f16_shared_gate_up_2d", 128);
         }
         fprintf(stderr, "XE_QUALITY_DISPATCH shared_gate_up_kernel=%s\n",
@@ -947,7 +986,7 @@ static void xe_three_stage_init(xe_engine *e, uint32_t block_flags,
                                          xe_three_stage_build_flags, 0);
         const char *const names[] = {"qk", "softmax", "pv"};
         for (size_t i = 0; i < sizeof names / sizeof *names; i++)
-            stage->kernels[i] = xe_gpu_load_xmx_kernel(stage->module, names[i],
+            stage->kernels[i] = xe_gpu_load_sg16_kernel(stage->module, names[i],
                                                       i == 1 ? 256 : 64);
         stage->score = xe_alloc(e, stage->scratch_bytes, XE_MEM_SHARED);
         stage->probability = xe_alloc(e, stage->scratch_bytes, XE_MEM_SHARED);
@@ -1032,6 +1071,14 @@ static void xe_gpu_init(xe_engine *e) {
     ze_device_compute_properties_t compute = {.stype = ZE_STRUCTURE_TYPE_DEVICE_COMPUTE_PROPERTIES};
     ze_device_fp_flags_t fp16_flags;
     const char *f16_unavailable = xe_gpu_f16_unavailable(&e->gpu, &extensions, &compute, &fp16_flags);
+    if (e->mellum) {
+        if (!fp16_flags || !xe_gpu_has_sg16(&compute) ||
+            compute.maxTotalGroupSize < 128 || compute.maxGroupSizeX < 128)
+            xe_fatal("Mellum prefill requires FP16, subgroup 16 and 128-thread workgroups on %s",
+                     properties.name);
+        xe_mellum_gpu_init(e, properties.deviceId == 0xb080 && !f16_unavailable);
+        return;
+    }
     e->gpu.module = xe_gpu_load_module(e, "zeModuleCreate common",
                                       _binary_xenolith_gpu_spv_start,
                                       _binary_xenolith_gpu_spv_end, "", 0);
@@ -3792,6 +3839,7 @@ static void xe_skip_value(xe_cur *c, uint32_t type) {
             xe_fatal("gguf: nested arrays not supported");
         } else {
             size_t sz = xe_type_size(etype);
+            if (n > SIZE_MAX / sz) xe_fatal("gguf: array too large");
             xe_need(c, sz * n);
             c->pos += sz * n;
         }
@@ -3838,6 +3886,14 @@ static xe_str xe_expect_string(xe_cur *c, uint32_t type, const char *key) {
 }
 
 static uint64_t xe_fnv1a(const char *p, uint32_t n);
+static uint32_t xe_cpt_to_utf8(uint32_t cpt, char *dst);
+/* GPT-2 maps bytes outside its printable ranges to consecutive codepoints at U+0100. */
+static uint32_t xe_gpt2_cp(uint8_t byte) {
+    if (byte <= 32) return 256u + byte;
+    if (byte >= 127 && byte <= 160) return 289u + byte - 127u;
+    if (byte == 173) return 323u;
+    return byte;
+}
 
 static void xe_expect_array_header(xe_cur *c, uint32_t vtype, uint32_t want_etype, uint64_t want_n, const char *key) {
     if (vtype != XE_T_ARRAY) xe_fatal("%s: expected array, found value type %u", key, vtype);
@@ -4194,11 +4250,25 @@ static xe_cur xe_parse_header(xe_engine *e, const char *gguf_path) {
     e->gguf_version = version;
 
     uint64_t n_tensors = xe_u64(&c);
-    if (!e->vocab_only && n_tensors != XE_TENSOR_COUNT)
-        xe_fatal("%s: expected %d tensors, found %llu", gguf_path, XE_TENSOR_COUNT, (unsigned long long)n_tensors);
-
     e->n_kv = xe_u64(&c);
-
+    xe_cur scan = c;
+    for (uint64_t i = 0; i < e->n_kv; i++) {
+        xe_str key = xe_read_str(&scan);
+        uint32_t type = xe_u32(&scan);
+        if (xe_str_eq(key, "general.architecture")) {
+            xe_str arch = xe_expect_string(&scan, type, "general.architecture");
+            if (xe_str_eq(arch, "mellum")) {
+                e->mellum = calloc(1, sizeof *e->mellum);
+                if (!e->mellum) xe_fatal("out of memory loading Mellum");
+            }
+            break;
+        }
+        xe_skip_value(&scan, type);
+    }
+    unsigned expected = e->mellum ? XE_MELLUM_TENSORS : XE_TENSOR_COUNT;
+    if (!e->vocab_only && n_tensors != expected)
+        xe_fatal("%s: expected %u tensors, found %llu", gguf_path, expected,
+                 (unsigned long long)n_tensors);
     return c;
 }
 
@@ -4293,18 +4363,30 @@ static void xe_parse_metadata(xe_engine *e, xe_cur *c, const char *gguf_path) {
         }
 
         if (XE_KEY("tokenizer.ggml.tokens")) {
+            if (e->tok_tokens) xe_fatal("%s: duplicate tokenizer.ggml.tokens", gguf_path);
+            xe_cur array = *c;
+            xe_expect_array_header(&array, vtype, XE_T_STRING, XE_VOCAB, "tokenizer.ggml.tokens");
             xe_capture_array(c, vtype, "tokenizer.ggml.tokens", &e->tok_tokens, &e->tok_tokens_count);
             continue;
         }
         if (XE_KEY("tokenizer.ggml.scores")) {
+            if (e->tok_scores) xe_fatal("%s: duplicate tokenizer.ggml.scores", gguf_path);
+            xe_cur array = *c;
+            xe_expect_array_header(&array, vtype, XE_T_F32, XE_VOCAB, "tokenizer.ggml.scores");
             xe_capture_array(c, vtype, "tokenizer.ggml.scores", &e->tok_scores, &e->tok_scores_count);
             continue;
         }
         if (XE_KEY("tokenizer.ggml.token_type")) {
+            if (e->tok_token_type) xe_fatal("%s: duplicate tokenizer.ggml.token_type", gguf_path);
+            xe_cur array = *c;
+            xe_expect_array_header(&array, vtype, XE_T_I32, XE_VOCAB, "tokenizer.ggml.token_type");
             xe_capture_array(c, vtype, "tokenizer.ggml.token_type", &e->tok_token_type, &e->tok_token_type_count);
             continue;
         }
         if (XE_KEY("tokenizer.ggml.merges")) {
+            if (e->tok_merges) xe_fatal("%s: duplicate tokenizer.ggml.merges", gguf_path);
+            xe_cur array = *c;
+            xe_expect_array_header(&array, vtype, XE_T_STRING, XE_MERGES, "tokenizer.ggml.merges");
             xe_capture_array(c, vtype, "tokenizer.ggml.merges", &e->tok_merges, &e->tok_merges_count);
             continue;
         }
@@ -4365,25 +4447,45 @@ static xe_cur xe_cur_at(const xe_engine *e, const void *p) {
     return c;
 }
 
+static int32_t xe_token_type(const xe_engine *e, int32_t tok) {
+    int32_t t;
+    memcpy(&t, (const uint8_t *)e->tok_token_type + 4 * (size_t)tok, 4);
+    return t;
+}
+
+static const struct {
+    int32_t id;
+    const char *text;
+} xe_mellum_user_tokens[] = {
+    {23, "<think>"}, {24, "</think>"},
+    {29, "<tool_call>"}, {30, "</tool_call>"},
+    {31, "<tool_response>"}, {32, "</tool_response>"},
+};
+
 static void xe_tok_build(xe_engine *e, const char *gguf_path) {
     if (!e->tok_tokens) xe_fatal("%s: missing required key tokenizer.ggml.tokens", gguf_path);
-    if (!e->tok_scores) xe_fatal("%s: missing required key tokenizer.ggml.scores", gguf_path);
     if (!e->tok_token_type) xe_fatal("%s: missing required key tokenizer.ggml.token_type", gguf_path);
     if (!e->tok_merges) xe_fatal("%s: missing required key tokenizer.ggml.merges", gguf_path);
 
-    if (e->tok_tokens_count != XE_VOCAB)
-        xe_fatal("tokenizer.ggml.tokens: expected %d entries, found %llu", XE_VOCAB, (unsigned long long)e->tok_tokens_count);
-    if (e->tok_scores_count != XE_VOCAB)
-        xe_fatal("tokenizer.ggml.scores: expected %d entries, found %llu", XE_VOCAB, (unsigned long long)e->tok_scores_count);
-    if (e->tok_token_type_count != XE_VOCAB)
-        xe_fatal("tokenizer.ggml.token_type: expected %d entries, found %llu", XE_VOCAB, (unsigned long long)e->tok_token_type_count);
-    if (e->tok_merges_count != XE_MERGES)
-        xe_fatal("tokenizer.ggml.merges: expected %d entries, found %llu", XE_MERGES, (unsigned long long)e->tok_merges_count);
+    uint32_t vocab_size = e->mellum ? XE_MELLUM_VOCAB : XE_VOCAB;
+    uint32_t merge_count = e->mellum ? 98013 : XE_MERGES;
+    if (e->tok_tokens_count != vocab_size)
+        xe_fatal("tokenizer.ggml.tokens: expected %u entries, found %llu",
+                 vocab_size, (unsigned long long)e->tok_tokens_count);
+    if (e->tok_token_type_count != vocab_size)
+        xe_fatal("tokenizer.ggml.token_type: expected %u entries, found %llu",
+                 vocab_size, (unsigned long long)e->tok_token_type_count);
+    if (e->tok_merges_count != merge_count)
+        xe_fatal("tokenizer.ggml.merges: expected %u entries, found %llu",
+                 merge_count, (unsigned long long)e->tok_merges_count);
+    if (!e->mellum && (!e->tok_scores || e->tok_scores_count != XE_VOCAB))
+        xe_fatal("tokenizer.ggml.scores: expected %d entries, found %llu",
+                 XE_VOCAB, (unsigned long long)e->tok_scores_count);
 
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
 
-    e->tok_piece = xe_alloc(e, XE_VOCAB * sizeof *e->tok_piece, XE_MEM_HOST);
+    e->tok_piece = xe_alloc(e, vocab_size * sizeof *e->tok_piece, XE_MEM_HOST);
     e->tok_hash = xe_alloc(e, XE_TOK_HASH * sizeof *e->tok_hash, XE_MEM_HOST);
     e->tok_merge = xe_alloc(e, XE_MERGE_HASH * sizeof *e->tok_merge, XE_MEM_HOST);
 
@@ -4392,7 +4494,7 @@ static void xe_tok_build(xe_engine *e, const char *gguf_path) {
 
     xe_cur c = xe_cur_at(e, e->tok_tokens);
     uint32_t max_piece = 0;
-    for (int32_t id = 0; id < XE_VOCAB; id++) {
+    for (int32_t id = 0; id < (int32_t)vocab_size; id++) {
         xe_str s = xe_read_str(&c);
         if (s.len > 0xffffffffull) xe_fatal("tokenizer.ggml.tokens: piece %d too long", id);
         e->tok_piece[id] = s;
@@ -4400,7 +4502,7 @@ static void xe_tok_build(xe_engine *e, const char *gguf_path) {
     }
     e->tok_max_piece = max_piece;
 
-    for (int32_t id = 0; id < XE_VOCAB; id++) {
+    for (int32_t id = 0; id < (int32_t)vocab_size; id++) {
         const xe_str *s = &e->tok_piece[id];
         uint32_t i = (uint32_t)xe_fnv1a(s->p, (uint32_t)s->len) & (XE_TOK_HASH - 1);
         for (;;) {
@@ -4415,39 +4517,58 @@ static void xe_tok_build(xe_engine *e, const char *gguf_path) {
         e->tok_hash[i] = id;
     }
 
-    static const char xe_hex[] = "0123456789ABCDEF";
-    for (int b = 0; b < 256; b++) {
-        char lit[6] = { '<', '0', 'x', xe_hex[b >> 4], xe_hex[b & 15], '>' };
-        int32_t id = xe_vocab_find(e, lit, 6);
-        if (id != XE_BYTE0_ID + b)
-            xe_fatal("%s: tokenizer.ggml.tokens: expected \"%.*s\" at id %d, found %d",
-                     gguf_path, 6, lit, XE_BYTE0_ID + b, id);
-    }
+    if (e->mellum) {
+        for (unsigned b = 0; b < 256; b++) {
+            char lit[4];
+            uint32_t cp = xe_gpt2_cp((uint8_t)b);
+            uint32_t len = xe_cpt_to_utf8(cp, lit);
+            if (xe_vocab_find(e, lit, len) < 0)
+                xe_fatal("%s: tokenizer.ggml.tokens: missing GPT-2 byte token for %u", gguf_path, b);
+            e->tok_byte_by_codepoint[cp] = (uint8_t)b;
+        }
+        for (size_t i = 0; i < sizeof xe_mellum_user_tokens / sizeof *xe_mellum_user_tokens; i++) {
+            int32_t id = xe_mellum_user_tokens[i].id;
+            const char *piece = xe_mellum_user_tokens[i].text;
+            if (xe_vocab_find(e, piece, (uint32_t)strlen(piece)) != id ||
+                xe_token_type(e, id) != XE_TT_USER_DEFINED)
+                xe_fatal("%s: tokenizer.ggml.tokens: expected user-defined token \"%s\" at id %d",
+                         gguf_path, piece, id);
+        }
+    } else {
+        static const char xe_hex[] = "0123456789ABCDEF";
+        for (int b = 0; b < 256; b++) {
+            char lit[6] = { '<', '0', 'x', xe_hex[b >> 4], xe_hex[b & 15], '>' };
+            int32_t id = xe_vocab_find(e, lit, 6);
+            if (id != XE_BYTE0_ID + b)
+                xe_fatal("%s: tokenizer.ggml.tokens: expected \"%.*s\" at id %d, found %d",
+                         gguf_path, 6, lit, XE_BYTE0_ID + b, id);
+        }
 
-    static const struct { const char *piece; int32_t id; } controls[] = {
-        { "<|tool>", 46 },
-        { "<tool|>", 47 },
-        { "<|tool_call>", 48 },
-        { "<tool_call|>", 49 },
-        { "<|tool_response>", 50 },
-        { "<tool_response|>", 51 },
-        { "<|\"|>", 52 },
-        { "<|think|>", 98 },
-        { "<|channel>", XE_CHANNEL_BEGIN_ID },
-        { "<channel|>", XE_CHANNEL_END_ID },
-        { "<|turn>", XE_TURN_BEGIN_ID },
-        { "<turn|>", XE_TURN_END_ID },
-    };
-    for (size_t i = 0; i < sizeof controls / sizeof controls[0]; i++) {
-        int32_t id = xe_vocab_find(e, controls[i].piece, (uint32_t)strlen(controls[i].piece));
-        if (id != controls[i].id)
-            xe_fatal("%s: tokenizer.ggml.tokens: expected \"%s\" at id %d, found %d",
-                     gguf_path, controls[i].piece, controls[i].id, id);
+        static const struct { const char *piece; int32_t id; } controls[] = {
+            { "<|tool>", 46 },
+            { "<tool|>", 47 },
+            { "<|tool_call>", 48 },
+            { "<tool_call|>", 49 },
+            { "<|tool_response>", 50 },
+            { "<tool_response|>", 51 },
+            { "<|\"|>", 52 },
+            { "<|think|>", 98 },
+            { "<|channel>", XE_CHANNEL_BEGIN_ID },
+            { "<channel|>", XE_CHANNEL_END_ID },
+            { "<|turn>", XE_TURN_BEGIN_ID },
+            { "<turn|>", XE_TURN_END_ID },
+        };
+        for (size_t i = 0; i < sizeof controls / sizeof controls[0]; i++) {
+            int32_t id = xe_vocab_find(e, controls[i].piece, (uint32_t)strlen(controls[i].piece));
+            if (id != controls[i].id)
+                xe_fatal("%s: tokenizer.ggml.tokens: expected \"%s\" at id %d, found %d",
+                         gguf_path, controls[i].piece, controls[i].id, id);
+        }
     }
 
     char *concat = xe_alloc(e, max_piece + 1, XE_MEM_HOST);
     xe_cur mc = xe_cur_at(e, e->tok_merges);
-    for (uint32_t rank = 0; rank < XE_MERGES; rank++) {
+    for (uint32_t rank = 0; rank < merge_count; rank++) {
         xe_str s = xe_read_str(&mc);
         uint64_t sp = 0;
         for (uint64_t k = 1; k < s.len; k++)
@@ -4756,13 +4877,16 @@ static void xe_repack(xe_engine *e, const char *gguf_path) {
 #endif
 }
 
+#include "mellum_loader.c"
+
 static xe_engine *xe_open_common(const char *gguf_path, int vocab_only, xe_cur *c) {
     xe_engine *e = xe_map_file(gguf_path);
     e->vocab_only = vocab_only;
     e->context = XE_CONTEXT_DEFAULT;
     e->scalar_rms = 1;
     *c = xe_parse_header(e, gguf_path);
-    xe_parse_metadata(e, c, gguf_path);
+    if (e->mellum) xe_mellum_metadata(e, c, gguf_path);
+    else xe_parse_metadata(e, c, gguf_path);
     e->tensor_directory_pos = c->pos;
     xe_tok_build(e, gguf_path);
     if (vocab_only) {
@@ -4787,7 +4911,9 @@ const uint8_t *xe_engine_model_fingerprint(xe_engine *e) {
 /* Copy before deferred vocab-only initialization; callers retain their arrays. */
 static void xe_engine_set_options(xe_engine *e, const xe_engine_options *options) {
     xe_engine_options o = options ? *options : (xe_engine_options){0};
-    int context = o.context ? o.context : XE_CONTEXT_DEFAULT;
+    int context = o.context ? o.context : (e->mellum ? 8192 : XE_CONTEXT_DEFAULT);
+    if (e->mellum && context > XE_MELLUM_CONTEXT)
+        xe_fatal("Mellum context exceeds %d", XE_MELLUM_CONTEXT);
     if (context < XE_CONTEXT_MIN || context > XE_CONTEXT_MAX)
         xe_fatal("context: capacity %d out of range [%d, %d]", context, XE_CONTEXT_MIN, XE_CONTEXT_MAX);
     if (o.workers < 0 || o.workers > CPU_SETSIZE || o.cpu_count < 0 ||
@@ -4813,6 +4939,11 @@ static xe_engine *xe_engine_open_impl(const char *gguf_path, const xe_engine_opt
     xe_engine *e = xe_open_common(gguf_path, 0, &c);
     xe_engine_set_options(e, options);
     xe_worker_config_init(e);
+    if (e->mellum) {
+        if (prepare_cache) xe_engine_model_fingerprint(e);
+        xe_mellum_load(e, &c, gguf_path);
+        return e;
+    }
     xe_bind_tensors(e, &c, gguf_path);
     xe_check_complete(e, gguf_path);
     if (prepare_cache) {
@@ -4872,6 +5003,10 @@ xe_engine *xe_engine_open_vocab(const char *gguf_path) {
 }
 
 int xe_engine_enable_vision(xe_engine *e,const char *path,char *error,size_t cap) {
+    if (e && e->mellum) {
+        if (error && cap) snprintf(error, cap, "Mellum accepts text input only");
+        return 0;
+    }
     if(!e||e->vision_weights){if(error&&cap)snprintf(error,cap,"vision already open or engine missing");return 0;}
     xe_worker_pool_init(e);
     xe_require_owner(e);
@@ -4985,6 +5120,12 @@ void xe_engine_close(xe_engine *e) {
     xe_free(e, e->f32_slab, XE_MEM_SHARED);
     for (int i = 0; i < e->repack_part_count; i++)
         xe_free(e, e->repack_parts[i], XE_MEM_SHARED);
+    if (e->mellum) {
+        if (e->mellum->gpu) xe_mellum_gpu_free(e);
+        for (int i = 0; i < XE_MELLUM_TENSORS; i++)
+            xe_free(e, e->mellum->storage[i], XE_MEM_SHARED);
+        free(e->mellum);
+    }
     xe_gpu_destroy(e);
     xe_free(e, e->tok_merge, XE_MEM_HOST);
     xe_free(e, e->tok_hash, XE_MEM_HOST);
@@ -4996,6 +5137,15 @@ void xe_engine_close(xe_engine *e) {
 }
 
 void xe_engine_info(const xe_engine *e, FILE *out) {
+    if (e->mellum) {
+        fprintf(out, "name             %s\narchitecture     mellum\n"
+                     "quantization     MXFP4_MOE (84 MXFP4, 114 Q8_0, 141 F32)\n"
+                     "model size       %.2f GiB\ncontext          %d\n"
+                     "layers           28 (21 sliding, 7 global)\n"
+                     "experts          8 of 64\nvocabulary       98304\n",
+                e->name ? e->name : "Mellum", (double)e->map_len / 1073741824, e->context);
+        return;
+    }
     uint64_t total_bytes = e->q4_0_bytes + e->f32_bytes;
     double q4_0_gib = e->q4_0_bytes / 1073741824.0;
     double f32_mib = e->f32_bytes / 1048576.0;
@@ -5141,8 +5291,10 @@ static int xe_bpe_chunk(const xe_engine *e, const char *s, uint32_t len,
     int nout = 0;
     for (int i = 0; i >= 0; i = sym[i].next) {
         if (sym[i].id >= 0) { out[nout++] = sym[i].id; continue; }
-        for (uint32_t k = 0; k < sym[i].n; k++)
+        for (uint32_t k = 0; k < sym[i].n; k++) {
+            if (e->mellum) xe_fatal("tokenizer: missing GPT-2 byte symbol");
             out[nout++] = XE_BYTE0_ID + (uint8_t)s[sym[i].off + k];
+        }
     }
 
     xe_free(e, heap, XE_MEM_HOST);
@@ -5209,6 +5361,112 @@ static uint32_t xe_escape(const char *text, size_t n, char *dst) {
     return o;
 }
 
+/* Decode one scalar, treating a malformed byte as a separate replacement character. */
+static uint32_t xe_read_utf8(const char *s, size_t n, size_t *width) {
+    const uint8_t *p = (const uint8_t *)s;
+    uint8_t b = p[0];
+    *width = 1;
+    if (b < 0x80) return b;
+    if (b < 0xc2 || b > 0xf4) return 0xfffd;
+    size_t len = b < 0xe0 ? 2 : b < 0xf0 ? 3 : 4;
+    if (n < len) return 0xfffd;
+    uint32_t cp = b & (0x7fu >> len);
+    for (size_t i = 1; i < len; i++) {
+        if ((p[i] & 0xc0) != 0x80) return 0xfffd;
+        cp = (cp << 6) | (p[i] & 0x3f);
+    }
+    if ((len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000) ||
+        (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) return 0xfffd;
+    *width = len;
+    return cp;
+}
+
+typedef enum {
+    XE_CHAR_OTHER, XE_CHAR_LETTER, XE_CHAR_NUMBER, XE_CHAR_SPACE,
+} xe_char_category;
+
+static xe_char_category xe_mellum_category(uint32_t cp) {
+    if (cp < 0x80) {
+        if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return XE_CHAR_LETTER;
+        if (cp >= '0' && cp <= '9') return XE_CHAR_NUMBER;
+        if (cp == ' ' || (cp >= '\t' && cp <= '\r')) return XE_CHAR_SPACE;
+        return XE_CHAR_OTHER;
+    }
+    if (cp == 0x85 || cp == 0xa0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200a) ||
+        cp == 0x2028 || cp == 0x2029 || cp == 0x202f || cp == 0x205f || cp == 0x3000)
+        return XE_CHAR_SPACE;
+
+    size_t lo = 0;
+    size_t hi = sizeof xe_mellum_unicode_ranges / sizeof *xe_mellum_unicode_ranges;
+    while (hi - lo > 1) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (cp < (xe_mellum_unicode_ranges[mid] >> 2)) hi = mid;
+        else lo = mid;
+    }
+    return (xe_char_category)(xe_mellum_unicode_ranges[lo] & 3);
+}
+
+static xe_char_category xe_mellum_read_category(const char *text, size_t n, size_t *width) {
+    return xe_mellum_category(xe_read_utf8(text, n, width));
+}
+
+static size_t xe_mellum_chunk(const char *text, size_t n) {
+    size_t width;
+    xe_char_category cat = xe_mellum_read_category(text, n, &width);
+    if (cat == XE_CHAR_NUMBER) return width;
+
+    static const char *const contractions[] = {"'s", "'t", "'re", "'ve", "'m", "'ll", "'d"};
+    if (*text == '\'') {
+        for (size_t i = 0; i < sizeof contractions / sizeof *contractions; i++) {
+            size_t len = strlen(contractions[i]);
+            if (n >= len && memcmp(text, contractions[i], len) == 0) return len;
+        }
+    }
+
+    size_t end = width;
+    if (*text == ' ' && n > 1) {
+        size_t next_width;
+        xe_char_category next = xe_mellum_read_category(text + 1, n - 1, &next_width);
+        if (next == XE_CHAR_LETTER || next == XE_CHAR_OTHER) {
+            cat = next;
+            end += next_width;
+        }
+    }
+
+    size_t last = 0;
+    while (end < n && xe_mellum_read_category(text + end, n - end, &width) == cat) {
+        last = end;
+        end += width;
+    }
+    /* The preceding number split makes a number the end of this regex input,
+       so whitespace immediately before a number stays in one piece. */
+    if (cat == XE_CHAR_SPACE && last && end < n &&
+        xe_mellum_read_category(text + end, n - end, &width) != XE_CHAR_NUMBER)
+        return last;
+    return end;
+}
+
+/* User-defined tokens delimit independent regex inputs, even in plain text. */
+static size_t xe_mellum_find_user_token(const char *text, size_t n, int32_t *id, size_t *len) {
+    const char *end = text + n;
+    const char *p = text;
+    while ((p = memchr(p, '<', (size_t)(end - p))) != NULL) {
+        for (size_t i = 0; i < sizeof xe_mellum_user_tokens / sizeof *xe_mellum_user_tokens; i++) {
+            const char *piece = xe_mellum_user_tokens[i].text;
+            size_t width = strlen(piece);
+            if ((size_t)(end - p) >= width && memcmp(p, piece, width) == 0) {
+                *id = xe_mellum_user_tokens[i].id;
+                *len = width;
+                return (size_t)(p - text);
+            }
+        }
+        p++;
+    }
+    *id = -1;
+    *len = 0;
+    return n;
+}
+
 int xe_encode_text_bounded(const xe_engine *e, const char *text, int32_t *out, int cap) {
     if (!e || !text || !out) xe_fatal("encode_text: missing input");
     if (cap < 0) xe_fatal("encode_text: negative output capacity %d", cap);
@@ -5218,21 +5476,40 @@ int xe_encode_text_bounded(const xe_engine *e, const char *text, int32_t *out, i
 
     char *buf = xe_alloc(e, 3 * n, XE_MEM_HOST);
     int32_t *tmp = xe_alloc(e, 3 * n * sizeof(*tmp), XE_MEM_HOST);
-    uint32_t m = xe_escape(text, n, buf);
     int nout = 0;
-
-    for (uint32_t i = 0; i < m; ) {
-        uint32_t j = i;
-        if (buf[i] == '\n') {
-            while (j < m && buf[j] == '\n') j++;
-            int32_t id = xe_vocab_find(e, buf + i, j - i);
-            if (id >= 0) tmp[nout++] = id;
-            else nout += xe_bpe_chunk(e, buf + i, j - i, tmp + nout);
-        } else {
-            while (j < m && buf[j] != '\n') j++;
-            nout += xe_bpe_chunk(e, buf + i, j - i, tmp + nout);
+    if (e->mellum) {
+        for (size_t i = 0; i < n; ) {
+            int32_t special_id;
+            size_t special_len;
+            size_t span_end = i + xe_mellum_find_user_token(text + i, n - i, &special_id, &special_len);
+            while (i < span_end) {
+                size_t len = xe_mellum_chunk(text + i, span_end - i);
+                uint32_t escaped = 0;
+                for (size_t j = 0; j < len; j++)
+                    escaped += xe_cpt_to_utf8(xe_gpt2_cp((uint8_t)text[i + j]), buf + escaped);
+                nout += xe_bpe_chunk(e, buf, escaped, tmp + nout);
+                i += len;
+            }
+            if (special_id >= 0) {
+                tmp[nout++] = special_id;
+                i += special_len;
+            }
         }
-        i = j;
+    } else {
+        uint32_t m = xe_escape(text, n, buf);
+        for (uint32_t i = 0; i < m; ) {
+            uint32_t j = i;
+            if (buf[i] == '\n') {
+                while (j < m && buf[j] == '\n') j++;
+                int32_t id = xe_vocab_find(e, buf + i, j - i);
+                if (id >= 0) tmp[nout++] = id;
+                else nout += xe_bpe_chunk(e, buf + i, j - i, tmp + nout);
+            } else {
+                while (j < m && buf[j] != '\n') j++;
+                nout += xe_bpe_chunk(e, buf + i, j - i, tmp + nout);
+            }
+            i = j;
+        }
     }
 
     xe_free(e, buf, XE_MEM_HOST);
@@ -5247,28 +5524,38 @@ int xe_encode_text(const xe_engine *e, const char *text, int32_t *out, int cap) 
     return n;
 }
 
-static int32_t xe_token_type(const xe_engine *e, int32_t tok) {
-    int32_t t;
-    memcpy(&t, (const uint8_t *)e->tok_token_type + 4 * (size_t)tok, 4);
-    return t;
-}
-
 int xe_detokenize(const xe_engine *e, int32_t tok, char *buf, int cap) {
-    if (tok < 0 || tok >= XE_VOCAB)
-        xe_fatal("detokenize: token id %d out of range [0, %d]", tok, XE_VOCAB - 1);
+    if (tok < 0 || tok >= (int32_t)e->tok_tokens_count)
+        xe_fatal("detokenize: token id %d out of range [0, %d]", tok, (int)e->tok_tokens_count - 1);
 
     int32_t type = xe_token_type(e, tok);
-    if (type == XE_TT_BYTE) {
+    if (!e->mellum && type == XE_TT_BYTE) {
         if (cap < 1) xe_fatal("detokenize: output capacity %d too small for token %d", cap, tok);
         buf[0] = (char)(uint8_t)(tok - XE_BYTE0_ID);
         return 1;
     }
+    const xe_str *p = &e->tok_piece[tok];
+    if (e->mellum && type == XE_TT_USER_DEFINED) {
+        if (cap < 0 || p->len > (size_t)cap)
+            xe_fatal("detokenize: output capacity %d too small for token %d", cap, tok);
+        memcpy(buf, p->p, p->len);
+        return (int)p->len;
+    }
     if (type != XE_TT_NORMAL) return 0;
 
-    const xe_str *p = &e->tok_piece[tok];
     int nout = 0;
     for (uint64_t i = 0; i < p->len; ) {
         if (nout >= cap) xe_fatal("detokenize: output capacity %d too small for token %d", cap, tok);
+        if (e->mellum) {
+            size_t width;
+            uint32_t cp = xe_read_utf8(p->p + i, p->len - i, &width);
+            if (cp >= sizeof e->tok_byte_by_codepoint ||
+                (cp != 256 && !e->tok_byte_by_codepoint[cp]))
+                xe_fatal("detokenize: invalid GPT-2 byte symbol in token %d", tok);
+            buf[nout++] = (char)e->tok_byte_by_codepoint[cp];
+            i += width;
+            continue;
+        }
         if (p->len - i >= 3 && (uint8_t)p->p[i] == 0xe2 && (uint8_t)p->p[i + 1] == 0x96 && (uint8_t)p->p[i + 2] == 0x81) {
             buf[nout++] = ' ';
             i += 3;
@@ -5284,8 +5571,8 @@ int32_t xe_token_id(const xe_engine *e, const char *piece) {
 }
 
 const char *xe_token_piece(const xe_engine *e, int32_t tok, int *len) {
-    if (tok < 0 || tok >= XE_VOCAB)
-        xe_fatal("token_piece: token id %d out of range [0, %d]", tok, XE_VOCAB - 1);
+    if (tok < 0 || tok >= (int32_t)e->tok_tokens_count)
+        xe_fatal("token_piece: token id %d out of range [0, %d]", tok, (int)e->tok_tokens_count - 1);
     *len = (int)e->tok_piece[tok].len;
     return e->tok_piece[tok].p;
 }
@@ -5309,7 +5596,7 @@ int xe_context_size(const xe_engine *e) {
 
 int xe_vocab_size(const xe_engine *e) {
     if (!e) xe_fatal("vocab_size: missing engine");
-    return (int)e->tok_tokens_count;
+    return e->tok_tokens_count ? (int)e->tok_tokens_count : XE_VOCAB;
 }
 
 uint64_t xe_engine_model_size(const xe_engine *e) {
@@ -5374,6 +5661,10 @@ const char *xe_chat_template(const xe_engine *e, uint64_t *length) {
     if (!e) xe_fatal("chat_template: missing engine");
     if (length) *length = e->chat_template.len;
     return e->chat_template.p;
+}
+
+int xe_engine_is_mellum(const xe_engine *e) {
+    return e && e->mellum != NULL;
 }
 
 static inline __m256 xe_load_f16x8(const _Float16 *p) {
@@ -6042,6 +6333,9 @@ static void xe_prefill_batch_complete(xe_session *s, int output_logits) {
     }
 }
 
+#include "mellum_cpu.c"
+#include "mellum_gpu.c"
+
 static void xe_prefill_batch_run(xe_session *s, const int32_t *tokens,
                                  int rows, int batch_start,
                                  int output_logits) {
@@ -6283,7 +6577,7 @@ static int xe_session_prefill_reserve(xe_session *s,int rows) {
 int xe_session_set_text_prefill(xe_session *s,int rows) {
     if(!s||(rows!=512&&rows!=1024)||s->n_tokens||s->prefill_pending||s->cow)return 0;
     xe_require_owner(s->engine);
-    if(!xe_session_prefill_reserve(s,rows))return 0;
+    if(!s->engine->mellum && !xe_session_prefill_reserve(s,rows))return 0;
     s->text_prefill_rows=rows;return 1;
 }
 
@@ -6295,6 +6589,22 @@ xe_session *xe_session_new(xe_engine *e) {
     xe_session *s = xe_alloc(e, sizeof *s, XE_MEM_HOST);
     memset(s, 0, sizeof *s);
     s->engine = e;
+    if (e->mellum) {
+        size_t window = e->context < XE_MELLUM_WINDOW ? e->context : XE_MELLUM_WINDOW;
+        size_t full_layers = XE_MELLUM_LAYERS / XE_MELLUM_GLOBAL_STRIDE;
+        size_t local_bytes = (XE_MELLUM_LAYERS - full_layers) * window * XE_MELLUM_KV * sizeof(_Float16);
+        size_t full_bytes = full_layers * e->context * XE_MELLUM_KV * sizeof(_Float16);
+        s->swa_k = xe_alloc(e, local_bytes, XE_MEM_SHARED);
+        s->swa_v = xe_alloc(e, local_bytes, XE_MEM_SHARED);
+        s->global_k = xe_alloc(e, full_bytes, XE_MEM_SHARED);
+        s->global_v = xe_alloc(e, full_bytes, XE_MEM_SHARED);
+        s->tokens = xe_alloc(e, e->context * sizeof(*s->tokens), XE_MEM_HOST);
+        s->logits = xe_alloc(e, XE_MELLUM_VOCAB * sizeof(*s->logits), XE_MEM_SHARED);
+        s->sample_candidates = xe_alloc(e, XE_MELLUM_VOCAB * sizeof(*s->sample_candidates), XE_MEM_HOST);
+        s->text_prefill_rows = 512;
+        xe_mellum_cpu_session_init(s);
+        return s;
+    }
     s->swa_k = xe_alloc(e, XE_SWA_SLAB_ELEMS * sizeof(*s->swa_k), XE_MEM_SHARED);
     s->swa_v = xe_alloc(e, XE_SWA_SLAB_ELEMS * sizeof(*s->swa_v), XE_MEM_SHARED);
     s->swa_spare_k = xe_alloc(e, XE_SWA_SLAB_ELEMS * sizeof(*s->swa_spare_k),
@@ -6375,6 +6685,11 @@ void xe_session_free(xe_session *s) {
         int end = source->n_tokens > s->n_tokens
                   ? source->n_tokens : s->n_tokens;
         xe_session_swa_mark(source, s->cow_split, end);
+    }
+    if (e->mellum) {
+        xe_mellum_cpu_session_free(s);
+        xe_free(e, s->logits, XE_MEM_SHARED);
+        xe_free(e, s->sample_candidates, XE_MEM_HOST);
     }
     xe_free(e, s->anchor_logits, XE_MEM_HOST);
     xe_free(e, s->anchor_swa_v, XE_MEM_HOST);
@@ -6491,6 +6806,15 @@ static void xe_session_extend(xe_session *s, const int32_t *tokens, int end,
         int start = s->n_tokens;
         int rows = end - start;
         if (rows > s->text_prefill_rows) rows = s->text_prefill_rows;
+        if (s->engine->mellum) {
+            if (rows == 1 && cpu_single)
+                xe_mellum_cpu_token(s, tokens[start], start, 1);
+            else
+                xe_mellum_gpu_prefill(s, tokens + start, rows, start, start + rows == end);
+            memmove(s->tokens + start, tokens + start, rows * sizeof(*tokens));
+            s->n_tokens += rows;
+            continue;
+        }
         if (rows == 1 && cpu_single) {
             int pos = s->n_tokens;
             xe_decode_token_mode(s, tokens[pos], pos,
@@ -6502,7 +6826,7 @@ static void xe_session_extend(xe_session *s, const int32_t *tokens, int end,
         xe_prefill_batch_run(s, tokens + start, rows, start,
                              start + rows == end);
     }
-    if (!s->cow) xe_session_swa_mirror(s, mirror_start, s->n_tokens);
+    if (!s->cow && !s->engine->mellum) xe_session_swa_mirror(s, mirror_start, s->n_tokens);
 }
 
 void xe_session_rewind(xe_session *s, int position) {
@@ -6532,9 +6856,9 @@ static void xe_session_sync_report_impl(xe_session *s, const xe_tokens *prefix,
     if (n <= 0 || n > s->engine->context)
         xe_fatal("session_sync: prefix length %d out of range [1, %d]", n, s->engine->context);
     for (int i = 0; i < n; i++)
-        if (prefix->v[i] < 0 || prefix->v[i] >= XE_VOCAB)
+        if (prefix->v[i] < 0 || prefix->v[i] >= xe_vocab_size(s->engine))
             xe_fatal("session_sync: token %d at position %d out of range [0, %d]",
-                     prefix->v[i], i, XE_VOCAB - 1);
+                     prefix->v[i], i, xe_vocab_size(s->engine) - 1);
 
     int current = s->n_tokens;
     int common_limit = n < current ? n : current;
@@ -6615,9 +6939,10 @@ int xe_session_has_visual(const xe_session *s) {
 int xe_session_sync_input_report(xe_session *s,const xe_input *in,xe_sync_report *report) {
     if(!s||s->cow||s->prefill_pending||!xe_input_layout_valid(in,s->engine->context))return 0;
     xe_require_owner(s->engine);
+    if (s->engine->mellum && in->visual_count) return 0;
     int previous=s->n_tokens;
     if(report)memset(report,0,sizeof *report);
-    for(int i=0;i<in->count;i++)if(in->tokens[i]<0||in->tokens[i]>=XE_VOCAB)return 0;
+    for(int i=0;i<in->count;i++)if(in->tokens[i]<0||in->tokens[i]>=xe_vocab_size(s->engine))return 0;
     for(size_t i=0;i<in->visual_count;i++)
         for(int j=0;j<in->visual[i].rows;j++)
             if(in->tokens[in->visual[i].start+j]!=xe_token_id(s->engine,"<|image|>"))return 0;
@@ -6852,10 +7177,11 @@ const float *xe_session_logits(xe_session *s) {
 
 int32_t xe_session_next(xe_session *s, xe_sampler *sp) {
     const float *logits = xe_session_logits(s);
-    return xe_sample_logits(logits, XE_VOCAB, s->sample_candidates, sp);
+    return xe_sample_logits(logits, xe_vocab_size(s->engine), s->sample_candidates, sp);
 }
 
 int xe_session_anchor_capture(xe_session *s) {
+    if (s && s->engine->mellum) return 0;
     if (!s || s->n_tokens <= 0) return 0;
     xe_require_owner(s->engine);
     if (!s->anchor_swa_k) {
@@ -6903,11 +7229,11 @@ int xe_session_anchor_valid(const xe_session *s) {
 int xe_session_token_near_top(xe_session *s, int32_t token,
                               int max_rank, float max_margin) {
     const float *logits = xe_session_logits(s);
-    if (token < 0 || token >= XE_VOCAB || max_rank < 1) return 0;
+    if (token < 0 || token >= xe_vocab_size(s->engine) || max_rank < 1) return 0;
     float value = logits[token];
     float best = value;
     int rank = 1;
-    for (int i = 0; i < XE_VOCAB; i++) {
+    for (int i = 0; i < xe_vocab_size(s->engine); i++) {
         if (logits[i] > best) best = logits[i];
         if (logits[i] > value) rank++;
     }
@@ -7227,6 +7553,7 @@ static int xe_snapshot_layout_build(int capacity, uint64_t position,
 }
 
 xe_snapshot_status xe_session_snapshot_size(xe_session *s, uint64_t *size) {
+    if (s && s->engine->mellum) return XE_SNAPSHOT_BACKEND;
     if (s && s->cow) return XE_SNAPSHOT_INVALID_ARGUMENT;
     if (!s || !size) return XE_SNAPSHOT_INVALID_ARGUMENT;
     xe_require_owner(s->engine);
@@ -7360,6 +7687,7 @@ static void xe_snapshot_encode_header(xe_engine *e,
 }
 
 xe_snapshot_status xe_session_snapshot_stream(xe_session *s, FILE *out) {
+    if (s && s->engine->mellum) return XE_SNAPSHOT_BACKEND;
     if (s && s->cow) return XE_SNAPSHOT_INVALID_ARGUMENT;
     if (!s || !out) return XE_SNAPSHOT_INVALID_ARGUMENT;
     xe_require_owner(s->engine);
@@ -7714,6 +8042,7 @@ static xe_snapshot_status xe_snapshot_read_kv(
 
 xe_snapshot_status xe_session_snapshot_check_prefix(xe_session *s, FILE *in,
                                                      uint64_t position) {
+    if (s && s->engine->mellum) return XE_SNAPSHOT_BACKEND;
     if (!s || !in || !position || position > (uint64_t)s->n_tokens)
         return XE_SNAPSHOT_INVALID_ARGUMENT;
     xe_require_owner(s->engine);
@@ -7747,6 +8076,7 @@ xe_snapshot_status xe_session_snapshot_check_prefix(xe_session *s, FILE *in,
 
 static xe_snapshot_status xe_session_snapshot_load_impl(xe_session *s, FILE *in,
                                             const xe_tokens *expected, const xe_input *mixed) {
+    if (s && s->engine->mellum) return XE_SNAPSHOT_BACKEND;
     if (!s || s->cow || !in || !expected) return XE_SNAPSHOT_INVALID_ARGUMENT;
     xe_require_owner(s->engine);
     if (!xe_snapshot_expected_valid(expected) || expected->len > s->engine->context)

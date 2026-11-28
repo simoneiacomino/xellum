@@ -56,7 +56,7 @@ enum {
     XE_CONTEXT_DEFAULT = XE_CONTEXT_MAX
 };
 
-/* Zero-initialize options for defaults. context=0 uses XE_CONTEXT_DEFAULT;
+/* Zero-initialize options for defaults. context=0 selects the model default (Gemma 262144, Mellum 8192);
  * workers=0 selects automatically unless cpus is supplied. cpus is an ordered
  * list of cpu_count allowed logical CPUs on distinct physical cores. cpus must
  * be NULL exactly when cpu_count is zero; a nonzero workers value must match
@@ -129,6 +129,7 @@ int xe_engine_worker_cpu(const xe_engine *e, int worker);
 void xe_tokens_push(xe_tokens *tokens, int32_t token);
 void xe_tokens_free(xe_tokens *tokens);
 const char *xe_chat_template(const xe_engine *e, uint64_t *length);
+int xe_engine_is_mellum(const xe_engine *e);
 
 /* Optional diagnostic observation of the real execution path after each layer.
  * hidden contains count floats, borrowed until callback returns; position is

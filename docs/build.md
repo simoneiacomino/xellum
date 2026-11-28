@@ -15,7 +15,7 @@ make
 ./xenolith chat
 ```
 
-The build embeds three SPIR-V modules in the executable. The offline compiler
+The build embeds SPIR-V modules in the executable. The offline compiler
 uses Xe-LP for the common kernels, DG2 for F16 projections and PVC for
 three-stage attention. Level Zero compiles for the selected GPU at startup.
 Xenolith selects the XMX paths automatically based on device capabilities and
@@ -56,3 +56,25 @@ command and refuses to replace a symlink or directory at that command path.
 For a Level Zero device/runtime check that does not load model weights, see
 [`xenolith check-device`](cli.md#device-check). For all commands and options,
 run `./xenolith --help`.
+
+## Mellum 2.1 Instruct
+
+For text inference, build Xenolith and use JetBrains' MXFP4_MOE checkpoint. The following uses the Hugging Face CLI to
+download the model. Run from the Xenolith source directory.
+
+```sh
+make
+model=Mellum2.1-12B-A2.5B-Instruct-MXFP4_MOE.gguf
+hf download JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF "$model" \
+    --revision a7b59537ac5f9405d641b1dbef6ba3a6ba8c0ab1 --local-dir models
+printf '%s  %s\n' aa9cd4212c79106e2652697cdc957fc317b2740afb87017a167b42683ad3c2a1 "models/$model" | sha256sum -c
+./xenolith chat "models/$model" --no-config --ctx 8192
+```
+
+Use `run` for a raw text prompt and `chat` for the Instruct template. The
+Arc B390 uses XMX projections. Intel Iris Xe uses SIMD16 integer dot products
+with blockwise Q8 activations. On Iris Xe, loading the model adds about 1.29 GiB
+to the expert weights to store their signs separately. CPU decode and GPU
+prefill share these weights.
+Mellum defaults to an 8192-token context. Set `--ctx` to select a different
+capacity up to 131072 tokens.

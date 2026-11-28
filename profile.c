@@ -6,6 +6,8 @@
 #include <string.h>
 
 enum {
+    PROFILE_MELLUM_START = 27,
+    PROFILE_MELLUM_END = 28,
     PROFILE_ID_EOS = 1,
     PROFILE_ID_BOS = 2,
     PROFILE_ID_TOOL_BEGIN = 46,
@@ -53,6 +55,7 @@ static const uint8_t profile_template_sha[32] = {
 
 struct profile {
     const xe_engine *engine;
+    int mellum;
     uint8_t *render;
     size_t render_length;
     size_t render_capacity;
@@ -82,6 +85,8 @@ struct profile {
 
 static const char *profile_piece(int32_t id) {
     switch (id) {
+    case PROFILE_MELLUM_START: return "<|im_start|>";
+    case PROFILE_MELLUM_END: return "<|im_end|>";
     case PROFILE_ID_EOS: return "<eos>";
     case PROFILE_ID_BOS: return "<bos>";
     case PROFILE_ID_TOOL_BEGIN: return "<|tool>";
@@ -104,8 +109,16 @@ static const char *profile_piece(int32_t id) {
 }
 
 const char *profile_model(const profile *p) {
-    (void)p;
-    return "gemma-4-26B-A4B-it-qat";
+    return p && p->mellum ? "Mellum2.1-12B-A2.5B-Instruct" : "gemma-4-26B-A4B-it-qat";
+}
+
+static profile_status prof_create(profile **out, const xe_engine *engine) {
+    profile *p = calloc(1, sizeof *p);
+    if (!p) return PROFILE_NOMEM;
+    p->engine = engine;
+    p->state = PROFILE_PS_CONTENT;
+    *out = p;
+    return PROFILE_OK;
 }
 
 profile_status profile_open(profile **out, const xe_engine *engine) {
@@ -143,12 +156,28 @@ profile_status profile_open(profile **out, const xe_engine *engine) {
     format_sha256_bytes(template_bytes, (size_t)template_length, digest);
     if (memcmp(digest, profile_template_sha, 32) != 0)
         return PROFILE_TEMPLATE_MISMATCH;
-    profile *p = calloc(1, sizeof *p);
-    if (!p) return PROFILE_NOMEM;
-    p->engine = engine;
-    p->state = PROFILE_PS_CONTENT;
-    *out = p;
-    return PROFILE_OK;
+    return prof_create(out, engine);
+}
+
+profile_status profile_open_mellum_chat(profile **out, const xe_engine *engine) {
+    static const uint8_t template_sha[32] = {
+        0xe6,0x74,0xcb,0xec,0x4c,0x38,0x4a,0xb5,0x0c,0x18,0xc9,0x1d,0x8c,0xad,0xa3,0xb6,
+        0x93,0x1d,0x7a,0x7e,0xe2,0x5d,0x9d,0xb0,0x04,0x36,0x6a,0xa4,0x40,0xc1,0xca,0x86
+    };
+    if (!out || !engine) return PROFILE_INVALID_ARGUMENT;
+    *out = NULL;
+    uint64_t length;
+    const char *bytes = xe_chat_template(engine, &length);
+    if (!bytes || !length || xe_eot_id(engine) != PROFILE_MELLUM_END ||
+        xe_token_id(engine, "<|im_start|>") != PROFILE_MELLUM_START ||
+        xe_token_id(engine, "<|im_end|>") != PROFILE_MELLUM_END)
+        return PROFILE_TEMPLATE_MISMATCH;
+    uint8_t digest[32];
+    format_sha256_bytes(bytes, length, digest);
+    if (memcmp(digest, template_sha, sizeof digest)) return PROFILE_TEMPLATE_MISMATCH;
+    profile_status status = prof_create(out, engine);
+    if (status == PROFILE_OK) (*out)->mellum = 1;
+    return status;
 }
 
 void profile_close(profile *p) {
@@ -623,6 +652,13 @@ profile_status profile_render_system(profile *p, const char *text,
     if (!p || !out || (tool_count && !tools))
         return PROFILE_INVALID_ARGUMENT;
     prof_begin(p);
+    if (p->mellum) {
+        if (thinking || tool_count) return PROFILE_INVALID_ARGUMENT;
+        if (text && (!prof_marker(p, PROFILE_MELLUM_START) || !prof_run_text(p, "system\n") ||
+                     !prof_run_text(p, text) || !prof_marker(p, PROFILE_MELLUM_END) ||
+                     !prof_run_text(p, "\n"))) return PROFILE_NOMEM;
+        return prof_finish(p, out);
+    }
     if (!prof_marker(p, PROFILE_ID_BOS)) return PROFILE_NOMEM;
     const char *begin = "";
     size_t length = 0;
@@ -693,6 +729,14 @@ profile_status profile_render_user(profile *p, const char *text,
                                    uint32_t turn, profile_render *out) {
     if (!p || !out || !text) return PROFILE_INVALID_ARGUMENT;
     prof_begin(p);
+    if (p->mellum) {
+        if (turn == PROFILE_TURN_OPEN && !prof_marker(p, PROFILE_MELLUM_END)) return PROFILE_NOMEM;
+        if (turn != PROFILE_TURN_PADDED && !prof_run_text(p, "\n")) return PROFILE_NOMEM;
+        if (!prof_marker(p, PROFILE_MELLUM_START) || !prof_run_text(p, "user\n") ||
+            !prof_run_text(p, text) || !prof_marker(p, PROFILE_MELLUM_END) ||
+            !prof_run_text(p, "\n")) return PROFILE_NOMEM;
+        return prof_finish(p, out);
+    }
     profile_status status = prof_prefix(p, turn);
     if (status != PROFILE_OK) return status;
     const char *begin;
@@ -811,6 +855,12 @@ profile_status profile_render_reply_open(profile *p, uint32_t turn,
                                          profile_render *out) {
     if (!p || !out) return PROFILE_INVALID_ARGUMENT;
     prof_begin(p);
+    if (p->mellum) {
+        if (thinking || after_tool) return PROFILE_INVALID_ARGUMENT;
+        if (!prof_marker(p, PROFILE_MELLUM_START) || !prof_run_text(p, "assistant\n"))
+            return PROFILE_NOMEM;
+        return prof_finish(p, out);
+    }
     if (turn != PROFILE_TURN_OPEN) {
         profile_status status = prof_model_open(p, turn);
         if (status != PROFILE_OK) return status;

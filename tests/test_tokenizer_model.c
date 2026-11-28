@@ -317,6 +317,48 @@ static int stage_chat_prompt(xe_engine *e) {
     return ok;
 }
 
+static int stage_mellum(const xe_engine *e) {
+    /* Raw IDs from llama.cpp ee0445c99 and the Mellum2.1 Instruct MXFP4_MOE GGUF. */
+    static const struct {
+        const char *text;
+        int count;
+        int32_t ids[18];
+    } cases[] = {
+        { "Hello, world!", 4, {7995, 46, 1685, 35} },
+        { "don't we're I've she'll he'd", 10,
+          {14734, 1445, 545, 4366, 397, 6070, 1837, 4724, 539, 10168} },
+        { "\t  café\r\n\nélève \t", 8, {7579, 86515, 571, 233, 64574, 10886, 372, 13575} },
+        { "誕生日 १२ ١٢ Ⅷ²", 18,
+          {18410, 278, 11883, 13758, 255, 5313, 135, 5313, 136, 255, 184, 129,
+           184, 130, 255, 72582, 135, 3808} },
+        { "cafe\u0301 🚀", 5, {85293, 15985, 16121, 283, 257} },
+        { "<think>x</think> <tool_call>{}</tool_call>", 7, {23, 122, 24, 255, 29, 5798, 30} },
+        { "<|im_end|>", 6, {62, 126, 396, 97, 480, 48643} },
+        { "   123\nfoo  \t", 7, {308, 51, 52, 53, 233, 6997, 10891} },
+    };
+
+    int ok = 1;
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        int32_t ids[64];
+        int n = xe_encode_text_bounded(e, cases[i].text, ids, (int)(sizeof ids / sizeof *ids));
+        if (!ids_equal(ids, n, cases[i].ids, cases[i].count)) {
+            printf("tokenizer: Mellum case %zu FAIL (IDs)\n", i + 1);
+            ok = 0;
+            continue;
+        }
+
+        char decoded[512];
+        int used = 0;
+        for (int j = 0; j < n; j++)
+            used += xe_detokenize(e, ids[j], decoded + used, (int)sizeof decoded - used);
+        if ((size_t)used != strlen(cases[i].text) || memcmp(decoded, cases[i].text, (size_t)used) != 0) {
+            printf("tokenizer: Mellum case %zu FAIL (decoded bytes)\n", i + 1);
+            ok = 0;
+        }
+    }
+    return ok;
+}
+
 int main(int argc, char **argv) {
     if (argc > 2) usage(argv[0]);
     const char *model = argc == 2 ? argv[1] : getenv("XENOLITH_MODEL");
@@ -324,10 +366,15 @@ int main(int argc, char **argv) {
     char here[1024];
     here_dir(argv[0], here, sizeof here);
     xe_engine *e = xe_engine_open_vocab(model);
-    int ok = stage_fixtures(e, here);
-    ok &= stage_corpus(e, here);
-    ok &= stage_roundtrip(e, here);
-    ok &= stage_chat_prompt(e);
+    int ok;
+    if (xe_engine_is_mellum(e)) {
+        ok = stage_mellum(e);
+    } else {
+        ok = stage_fixtures(e, here);
+        ok &= stage_corpus(e, here);
+        ok &= stage_roundtrip(e, here);
+        ok &= stage_chat_prompt(e);
+    }
     xe_engine_close(e);
     printf("tokenizer: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

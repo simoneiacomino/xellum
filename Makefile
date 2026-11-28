@@ -4,7 +4,7 @@ $(error CTX is now a runtime option; use --ctx N when starting xenolith)
 endif
 BUILD_COMMIT=$(shell git rev-parse --short=9 HEAD 2>/dev/null || printf unknown)
 BASE_CFLAGS=-O3 -march=native -std=c11 -Wall -Wextra -pthread
-NUMERIC_SOURCES=xenolith.c xenolith.cl xenolith_f16.cl xenolith_f16_ops.h xenolith_gate_up.h xenolith_shared_gate_up.cl xenolith_attention.cl cpu_policy.c cpu_policy.h cpu_topology.c cpu_topology.h vision.c vision.h vision_encoder.c vision_encoder.h vision_internal.h vision.cl vendor/stb/stb_image.h
+NUMERIC_SOURCES=xenolith.c mellum_loader.c mellum_cpu.c mellum_gpu.c mellum.cl mellum_dims.h mellum_unicode.h xenolith.cl xenolith_f16.cl xenolith_f16_ops.h xenolith_gate_up.h xenolith_shared_gate_up.cl xenolith_attention.cl cpu_policy.c cpu_policy.h cpu_topology.c cpu_topology.h vision.c vision.h vision_encoder.c vision_encoder.h vision_internal.h vision.cl vendor/stb/stb_image.h
 NUMERIC_SOURCE_HASH=$(shell sha256sum $(NUMERIC_SOURCES) | sha256sum | cut -d' ' -f1)
 NUMERIC_CFLAGS_HASH=$(shell printf '%s' '$(BASE_CFLAGS)' | sha256sum | cut -d' ' -f1)
 CFLAGS=$(BASE_CFLAGS) -DXE_BUILD_COMMIT='"$(BUILD_COMMIT)"' \
@@ -18,7 +18,7 @@ bindir ?= $(PREFIX)/bin
 INSTALL ?= install
 
 OCLOC_DEVICE?=xe-lp
-GPU_SPV=xenolith_gpu.spv xenolith_f16.spv xenolith_f16_2d.spv xenolith_shared_gate_up.spv xenolith_attention.spv
+GPU_SPV=mellum_simd.spv mellum.spv xenolith_gpu.spv xenolith_f16.spv xenolith_f16_2d.spv xenolith_shared_gate_up.spv xenolith_attention.spv
 GPU_OBJ=xenolith_gpu_spv.o
 VISION_OBJS=vision.o vision_encoder.o
 CPU_OBJS=cpu_policy.o cpu_topology.o
@@ -59,7 +59,7 @@ clean:
 	rm -f tests/test_cli_config tests/test_visual_cache tests/test_visual_replay tests/test_workers tests/test_cpu_policy tests/test_cpu_topology
 	rm -f *.o xenolith tests/test_cache_policy tests/test_cache_model tests/test_tokenizer_model tests/test_kv tests/test_kv_model tests/test_decode tests/test_context_limits \
 		tests/test_model_decode tests/test_fixture_decode bench/bench_decode \
-		tests/test_prefill_projection tests/test_prefill_qkv tests/test_prefill_swa \
+		tests/test_prefill_projection tests/test_mellum_projection tests/test_mellum_attention tests/test_prefill_qkv tests/test_prefill_swa \
 		tests/test_prefill_dense tests/test_prefill_layer tests/test_prefill_session \
 		tests/test_prefill_session_drop tests/test_prefill_session_safe \
 		tests/test_session_sync tests/test_format tests/test_snapshot \
@@ -93,6 +93,14 @@ xenolith_attention.spv: xenolith_attention.cl Makefile
 	ocloc compile -file $< -device pvc -spv_only -output $(@:.spv=) \
 		-output_no_suffix -out_dir . -options '-cl-std=CL3.0' -q
 
+mellum_simd.spv: mellum.cl mellum_dims.h Makefile
+	ocloc compile -file $< -device $(OCLOC_DEVICE) -spv_only -output $(@:.spv=) \
+		-output_no_suffix -out_dir . -options '-cl-std=CL3.0' -q
+
+mellum.spv: mellum.cl mellum_dims.h xenolith_f16_ops.h Makefile
+	ocloc compile -file $< -device dg2 -spv_only -output $(@:.spv=) \
+		-output_no_suffix -out_dir . -options '-cl-std=CL3.0 -DXE_F16_BLOCK_READ_2D' -q
+
 $(GPU_OBJ): $(GPU_SPV) Makefile
 	ld -r -b binary -z noexecstack -o $@ $(GPU_SPV)
 	objcopy --rename-section .data=.rodata,alloc,load,readonly,data,contents $@
@@ -104,7 +112,8 @@ TEST_CFLAGS=-O2 -std=c11 -Wall -Wextra -pthread
 HOST_UNIT_TESTS=tests/test_cpu_policy tests/test_cpu_topology tests/test_inference tests/test_format tests/test_sha256 tests/test_json tests/test_conversation tests/test_gpu_alloc tests/test_prefill_host tests/test_context_limits tests/test_visual_cache tests/test_visual_replay tests/test_vision_input
 # These execute the engine's worker ISA check or VNNI arithmetic.
 VNNI_TESTS=tests/test_workers tests/test_decode
-GPU_TESTS=tests/test_kv tests/test_snapshot tests/test_kvstore tests/test_prefill_session tests/test_vision_gpu
+GPU_TESTS=tests/test_kv tests/test_snapshot tests/test_kvstore tests/test_prefill_session \
+	tests/test_vision_gpu tests/test_mellum_projection tests/test_mellum_attention
 PERSISTENCE_TESTS=tests/test_cache_model tests/test_snapshot_model tests/test_conversation_model tests/test_session_sync
 PREFILL_TESTS=tests/test_prefill_projection tests/test_prefill_qkv tests/test_prefill_swa \
 	tests/test_prefill_dense tests/test_prefill_layer tests/test_prefill_session
@@ -114,6 +123,7 @@ ENGINE_TESTS=tests/test_snapshot tests/test_snapshot_model tests/test_kvstore \
 
 $(ENGINE_TESTS) tests/test_cache_model tests/test_cache_policy tests/test_context_limits \
     tests/test_gpu_alloc tests/test_prefill_host tests/test_vision_gpu tests/test_vision_session \
+    tests/test_mellum_projection tests/test_mellum_attention \
     tests/test_visual_cache tests/test_visual_replay tests/test_weights_identity \
     bench/bench_decode bench/bench_attention bench/bench_tg bench/bench_b3b: \
     xenolith_internal.h format.h $(NUMERIC_SOURCES)
@@ -220,6 +230,12 @@ tests/test_model_decode: tests/test_model_decode.c xenolith.c xenolith.h format.
 
 tests/test_kv_model: tests/test_kv_model.c xenolith.c xenolith.h format.o $(VISION_OBJS) $(GPU_OBJ) $(CPU_OBJS)
 	$(CC) $(CFLAGS) -I. -o $@ tests/test_kv_model.c format.o $(VISION_OBJS) $(GPU_OBJ) $(CPU_OBJS) $(LDLIBS)
+
+tests/test_mellum_projection: tests/test_mellum_projection.c xenolith.c xenolith.h format.o $(VISION_OBJS) $(GPU_OBJ) $(CPU_OBJS)
+	$(CC) $(CFLAGS) -I. -o $@ $< format.o $(VISION_OBJS) $(GPU_OBJ) $(CPU_OBJS) $(LDLIBS)
+
+tests/test_mellum_attention: tests/test_mellum_attention.c xenolith.c xenolith.h format.o $(VISION_OBJS) $(GPU_OBJ) $(CPU_OBJS)
+	$(CC) $(CFLAGS) -I. -o $@ $< format.o $(VISION_OBJS) $(GPU_OBJ) $(CPU_OBJS) $(LDLIBS)
 
 tests/test_prefill_projection: tests/test_prefill_projection.c xenolith.c xenolith.h format.o $(VISION_OBJS) $(GPU_OBJ) $(CPU_OBJS)
 	$(CC) $(CFLAGS) -I. -o $@ tests/test_prefill_projection.c format.o $(VISION_OBJS) $(GPU_OBJ) $(CPU_OBJS) $(LDLIBS)
@@ -346,6 +362,8 @@ check-gpu: $(GPU_TESTS)
 	./tests/test_kvstore
 	./tests/test_prefill_session route-reset
 	./tests/test_vision_gpu
+	./tests/test_mellum_projection
+	./tests/test_mellum_attention
 
 check: require-model tests/test_tokenizer_model tests/test_model_decode
 	$(MAKE) check-unit

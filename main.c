@@ -26,7 +26,7 @@ static void usage(void) {
 "  config init --model /path/model.gguf [--mmproj FILE] [--ctx N] [--config FILE]\n"
 "  config inspect --json [--config FILE] [--socket PATH] [--state DIR] [--cache DIR]\n"
 "  --config FILE selects native settings; --no-config runs without them\n"
-"  --ctx N  context capacity for inference commands (64..262144; default 262144)\n"
+"  --ctx N  context capacity (Gemma default 262144, Mellum default 8192)\n"
 "  --workers N|auto  --cpu-list id,id,...  (one worker per physical core)\n"
 "  Without CPU options, XE_WORKERS and XE_CPU_LIST supply the CPU plan.\n"
 "  info     print model metadata\n"
@@ -295,7 +295,7 @@ static int cmd_info(const char *model, int argc, char **argv) {
     model = cli_load_defaults(&defaults, model);
     cli_default_context(&defaults, &context, &context_seen);
     cli_lock(NULL);
-    xe_engine *e = xe_engine_open_with_context(model, context);
+    xe_engine *e = context_seen ? xe_engine_open_with_context(model, context) : xe_engine_open(model);
     xe_engine_info(e, stdout);
     xe_engine_close(e);
     cli_unlock();
@@ -346,8 +346,8 @@ static int cmd_detokenize(const char *model) {
             fprintf(stderr, "xenolith: detok: bad token list\n");
             exit(1);
         }
-        if (v < 0 || v > 262143) {
-            fprintf(stderr, "xenolith: detok: token id %ld out of range [0, 262143]\n", v);
+        if (v < 0 || v >= xe_vocab_size(e)) {
+            fprintf(stderr, "xenolith: detok: token id %ld out of range [0, %d]\n", v, xe_vocab_size(e) - 1);
             exit(1);
         }
         int n = xe_detokenize(e, (int32_t)v, buf, (int)sizeof buf);
@@ -411,8 +411,9 @@ static int cmd_tokenize(const char *model, int argc, char **argv) {
         fprintf(stderr, "xenolith: out of memory\n");
         exit(1);
     }
-    toks[0] = xe_bos_id(e);
-    int n = 1 + xe_encode_text(e, text, toks + 1, cap - 1);
+    int n = 0;
+    if (!xe_engine_is_mellum(e)) toks[n++] = xe_bos_id(e);
+    n += xe_encode_text(e, text, toks + n, cap - n);
 
     if (pieces) {
         for (int i = 0; i < n; i++) {
@@ -591,7 +592,7 @@ static int cmd_run(const char *model, int argc, char **argv) {
         fprintf(stderr,"xenolith: initial vision support requires --ctx 65536 or 131072\n");return 1;
     }
 
-    cli_cpu_finish(&cpu, context);
+    cli_cpu_finish(&cpu, context_seen || image_path ? context : 0);
     cli_lock(NULL);
 
     xe_image image = {0}; uint8_t projector_hash[32], model_hash[32]; float *image_embeddings = NULL;
@@ -609,17 +610,21 @@ static int cmd_run(const char *model, int argc, char **argv) {
         fprintf(stderr, "xenolith: out of memory\n");
         exit(1);
     }
-    toks[0] = xe_bos_id(e);
-    int encoded = xe_encode_text_bounded(e, prompt, toks + 1, ctx - 1);
-    if (encoded > ctx - 1) {
-        fprintf(stderr, "xenolith: run: prompt has %lld tokens including BOS; context capacity is %d\n",
-                (long long)encoded + 1, ctx);
+    int n = 0;
+    if (!xe_engine_is_mellum(e)) toks[n++] = xe_bos_id(e);
+    int encoded = xe_encode_text_bounded(e, prompt, toks + n, ctx - n);
+    if (encoded > ctx - n || !(n + encoded)) {
+        if (n)
+            fprintf(stderr, "xenolith: run: prompt has %lld tokens including BOS; context capacity is %d\n",
+                    (long long)encoded + n, ctx);
+        else
+            fprintf(stderr, "xenolith: run: prompt has %d tokens; expected 1..%d\n", encoded, ctx);
         free(toks);
         xe_engine_close(e);
         cli_unlock();
         return 1;
     }
-    int n = 1 + encoded;
+    n += encoded;
     xe_visual_span visual = {0};
     profile *visual_profile = NULL;
     if (image_embeddings) {
@@ -691,7 +696,7 @@ static int cmd_run(const char *model, int argc, char **argv) {
             if (profile_parser_feed(visual_profile,t,&event) != PROFILE_OK) exit(1);
             if (event.kind == PROFILE_PARSE_TEXT) fwrite(event.text,1,event.text_length,stdout);
         } else {
-            char buf[256];
+            char buf[512];
             int nb = xe_detokenize(e, t, buf, sizeof buf);
             fwrite(buf, 1, (size_t)nb, stdout);
         }
@@ -821,7 +826,7 @@ static int cmd_chat(const char *model, int argc, char **argv) {
         fprintf(stderr, "xenolith: vision chat requires --ctx 65536 or 131072\n");
         return 1;
     }
-    cli_cpu_finish(&cpu, context);
+    cli_cpu_finish(&cpu, context_seen || image_path ? context : 0);
     cli_lock(NULL);
 
     xe_image image = {0};
@@ -851,7 +856,9 @@ static int cmd_chat(const char *model, int argc, char **argv) {
     }
 
     profile *pf = NULL;
-    if (profile_open(&pf, e) != PROFILE_OK) {
+    int mellum = xe_engine_is_mellum(e);
+    profile_status opened = mellum ? profile_open_mellum_chat(&pf, e) : profile_open(&pf, e);
+    if (opened != PROFILE_OK) {
         fprintf(stderr, "xenolith: chat: model profile mismatch\n");
         exit(1);
     }
@@ -941,7 +948,7 @@ static int cmd_chat(const char *model, int argc, char **argv) {
                 t_prev = t_start;
             }
             int32_t t = xe_session_next(s, &sp);
-            if (t == eos) {
+            if (t == eos && !(mellum && t == eot)) {
                 stop = 1;
                 break;
             }
@@ -950,7 +957,7 @@ static int cmd_chat(const char *model, int argc, char **argv) {
                 turn = PROFILE_TURN_BARE;
                 break;
             }
-            char buf[256];
+            char buf[512];
             const char *visible = buf;
             int nb;
             if (image_embeddings) {
@@ -1047,11 +1054,12 @@ static void bench_time(char out[32]) {
 static void bench_prompt(xe_engine *e, xe_session *s, int32_t *tokens,
                          int offset, int n) {
     int first = 0;
-    if (!offset) {
+    if (!offset && !xe_engine_is_mellum(e)) {
         tokens[0] = xe_bos_id(e);
         first = 1;
     }
-    for (int i = first; i < n; i++) tokens[offset + i] = rand() % 262144;
+    int vocab = xe_vocab_size(e);
+    for (int i = first; i < n; i++) tokens[offset + i] = rand() % vocab;
     xe_tokens prefix = { tokens, offset + n, offset + n };
     xe_session_sync(s, &prefix);
 }
@@ -1059,12 +1067,13 @@ static void bench_prompt(xe_engine *e, xe_session *s, int32_t *tokens,
 static void bench_gen(xe_engine *e, xe_session *s, int32_t *tokens,
                       int offset, int n) {
     xe_tokens prefix = { tokens, offset, offset + n };
-    int32_t token = offset ? rand() % 262144 : xe_bos_id(e);
+    int vocab = xe_vocab_size(e);
+    int32_t token = offset || xe_engine_is_mellum(e) ? rand() % vocab : xe_bos_id(e);
     for (int i = 0; i < n; i++) {
         tokens[offset + i] = token;
         prefix.len = offset + i + 1;
         xe_session_sync(s, &prefix);
-        token = rand() % 262144;
+        token = rand() % vocab;
     }
 }
 
@@ -1289,7 +1298,7 @@ static int cmd_bench(const char *model, int argc, char **argv) {
     cli_default_context(&defaults, &context, &context_seen);
     if (params.n_prompt == 0 && params.n_gen == 0) usage();
 
-    cli_cpu_finish(&cpu, context);
+    cli_cpu_finish(&cpu, context_seen ? context : 0);
     cli_lock(NULL);
 
     xe_engine *e = xe_engine_open_with_options(model, &cpu.options);

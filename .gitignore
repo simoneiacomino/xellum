@@ -52,6 +52,7 @@ __pycache__/
 /tests/test_prefill_layer
 /tests/test_prefill_host
 /tests/test_prefill_projection
+/tests/test_mellum_projection
 /tests/test_prefill_qkv
 /tests/test_prefill_session
 /tests/test_prefill_session_drop
@@ -78,6 +79,7 @@ __pycache__/
 /tools/vision_reference
 /tests/test_vision_input
 /tests/test_vision_gpu
+/tests/test_mellum_attention
 
 tests/test_vision_session
 

@@ -130,6 +130,7 @@ static inline __attribute__((always_inline)) void mellum_gemm_tile(
 /* Eight packed int8 dot operands followed by an FP32 scale. */
 #define MELLUM_Q8_WORDS 9
 #define MELLUM_I8_ROWS 8
+#define MELLUM_DOWN_ROWS 16
 
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void mellum_quantize(__global const half *input, __global uint *packed,
@@ -161,6 +162,15 @@ static inline char4 mellum_i8_weights(uint low_bits, uint sign, int group) {
     return as_char4((low_bits & 0x0f0f0f0fu) | sign_bytes);
 }
 
+/* Codes 5, 7 and 11 encode 8, 12 and -12. Other used codes are
+ * signed four-bit integers. Each operation stays within its byte. */
+static inline char4 mellum_i8_compact_weights(uint codes) {
+    uint nibbles = codes & 0x0f0f0f0fu;
+    uint tag = ((codes >> 2) ^ (codes >> 3)) & codes & 0x01010101u;
+    uint value = nibbles + (nibbles & (tag * 255u)) - (tag << 1);
+    return as_char4(value | ((codes & 0x08080808u) * 30u));
+}
+
 static inline __attribute__((always_inline)) void mellum_load_q8_band(
         __global const uint *q, __local uint *tile, int blocks,
         int row, int limit, int block, int lane, int band_rows) {
@@ -177,17 +187,19 @@ static inline __attribute__((always_inline)) void mellum_dp4a_tile(
         __global const uchar *weight, __global const uchar *up,
         __global const half *input, __global float *out, __global half *activated,
         __local uint *activation, int row, int limit, int columns, int blocks,
-        int mx, int fused, int band_rows) {
+        int packed_bytes, int fused, int band_rows) {
+    const int mx = packed_bytes != 34;
+    const int compact = packed_bytes == XE_MELLUM_MX_DOWN_BYTES;
     int lane = get_local_id(0);
     int column = get_group_id(1) * 64 + lane;
     int row_limit = min(row + 32, limit);
-    const int block_bytes = 64 * (mx ? XE_MELLUM_MX_SIMD_BYTES : 34);
+    const int block_bytes = 64 * packed_bytes;
     weight += (size_t)get_group_id(1) * blocks * block_bytes;
     if (fused) up += (size_t)get_group_id(1) * blocks * block_bytes;
     __global const uint *q = (__global const uint *)input;
 
     for (; row < row_limit; row += band_rows) {
-        float acc[MELLUM_I8_ROWS] = {0.0f}, up_acc[MELLUM_I8_ROWS] = {0.0f};
+        float acc[MELLUM_DOWN_ROWS] = {0.0f}, up_acc[MELLUM_I8_ROWS] = {0.0f};
         mellum_load_q8_band(q, activation, blocks, row, row_limit, 0, lane, band_rows);
         for (int b = 0; b < blocks; ++b) {
             barrier(CLK_LOCAL_MEM_FENCE);
@@ -198,20 +210,27 @@ static inline __attribute__((always_inline)) void mellum_dp4a_tile(
 
             __global const uchar *wb = weight + b * block_bytes;
             __global const uchar *ub = fused ? up + b * block_bytes : wb;
-            float scale = mx ? mellum_mxfp4_scale(wb[20 * 64 + lane]) * 0.5f
+            float scale = mx ? mellum_mxfp4_scale(wb[(packed_bytes - 1) * 64 + lane]) * 0.5f
                              : (float)mellum_q8_scale(wb + 32 * 64 + 2 * lane);
             float us = fused ? mellum_mxfp4_scale(ub[20 * 64 + lane]) * 0.5f : 0.0f;
-            uint ws = mx ? ((__global const uint *)wb)[4 * 64 + lane] : 0u;
+            uint ws = mx && !compact ? ((__global const uint *)wb)[4 * 64 + lane] : 0u;
             uint ups = fused ? ((__global const uint *)ub)[4 * 64 + lane] : 0u;
-            int value[MELLUM_I8_ROWS] = {0}, ui[MELLUM_I8_ROWS] = {0};
+            int value[MELLUM_DOWN_ROWS] = {0}, ui[MELLUM_I8_ROWS] = {0};
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 __global const uint *words = (__global const uint *)wb + k * 64 + lane;
                 uint packed = words[0];
-                char4 wlo = mx ? mellum_i8_weights(packed, ws, k)
-                               : as_char4(packed);
-                char4 whi = mx ? mellum_i8_weights(packed >> 4, ws, k + 4)
-                               : as_char4(words[4 * 64]);
+                char4 wlo, whi;
+                if (compact) {
+                    wlo = mellum_i8_compact_weights(packed);
+                    whi = mellum_i8_compact_weights(packed >> 4);
+                } else if (mx) {
+                    wlo = mellum_i8_weights(packed, ws, k);
+                    whi = mellum_i8_weights(packed >> 4, ws, k + 4);
+                } else {
+                    wlo = as_char4(packed);
+                    whi = as_char4(words[4 * 64]);
+                }
                 uint up_packed = fused ? ((__global const uint *)ub)[k * 64 + lane] : 0;
                 char4 ulo = mellum_i8_weights(up_packed, ups, k);
                 char4 uhi = mellum_i8_weights(up_packed >> 4, ups, k + 4);
@@ -263,10 +282,10 @@ MELLUM_GEMM __kernel void mellum_dense(__global const uchar *weight,
     int row = get_group_id(0) * 32;
     if (rows - row <= 4)
         mellum_dp4a_tile(weight, 0, input, out, 0, activation,
-                         row, rows, columns, blocks, 0, 0, 4);
+                         row, rows, columns, blocks, 34, 0, 4);
     else
         mellum_dp4a_tile(weight, 0, input, out, 0, activation,
-                         row, rows, columns, blocks, 0, 0, MELLUM_I8_ROWS);
+                         row, rows, columns, blocks, 34, 0, MELLUM_I8_ROWS);
 #endif
 }
 
@@ -623,7 +642,7 @@ MELLUM_GEMM __kernel void mellum_gate_up(
 #ifdef XE_F16_BLOCK_READ_2D
         17;
 #else
-        XE_MELLUM_MX_SIMD_BYTES;
+        XE_MELLUM_MX_GATE_BYTES;
 #endif
     int limit = offsets[tile.x + 1];
 #ifdef XE_F16_BLOCK_READ_2D
@@ -639,10 +658,10 @@ MELLUM_GEMM __kernel void mellum_gate_up(
     __local uint activation[2 * MELLUM_I8_ROWS * MELLUM_Q8_WORDS];
     if (limit - tile.y <= 4)
         mellum_dp4a_tile(gate + weight_offset, up + weight_offset, input, 0, output, activation,
-                         tile.y, limit, XE_MELLUM_FFN, XE_MELLUM_EMBD / 32, 1, 1, 4);
+                         tile.y, limit, XE_MELLUM_FFN, XE_MELLUM_EMBD / 32, XE_MELLUM_MX_GATE_BYTES, 1, 4);
     else
         mellum_dp4a_tile(gate + weight_offset, up + weight_offset, input, 0, output, activation,
-                         tile.y, limit, XE_MELLUM_FFN, XE_MELLUM_EMBD / 32, 1, 1, MELLUM_I8_ROWS);
+                         tile.y, limit, XE_MELLUM_FFN, XE_MELLUM_EMBD / 32, XE_MELLUM_MX_GATE_BYTES, 1, MELLUM_I8_ROWS);
 #endif
 }
 
@@ -654,7 +673,7 @@ MELLUM_GEMM __kernel void mellum_down(
 #ifdef XE_F16_BLOCK_READ_2D
         17;
 #else
-        XE_MELLUM_MX_SIMD_BYTES;
+        XE_MELLUM_MX_DOWN_BYTES;
 #endif
     int limit = offsets[tile.x + 1];
 #ifdef XE_F16_BLOCK_READ_2D
@@ -669,14 +688,14 @@ MELLUM_GEMM __kernel void mellum_down(
         mellum_gemm_tile(weight + weight_offset, input, output, row, limit, column,
                          XE_MELLUM_EMBD, XE_MELLUM_FFN / 32, 1, 2);
 #else
-    __local uint activation[2 * MELLUM_I8_ROWS * MELLUM_Q8_WORDS];
+    __local uint activation[2 * MELLUM_DOWN_ROWS * MELLUM_Q8_WORDS];
     int row = tile.y;
     if (limit - row <= 4)
         mellum_dp4a_tile(weight + weight_offset, 0, input, output, 0, activation,
-                         row, limit, XE_MELLUM_EMBD, XE_MELLUM_FFN / 32, 1, 0, 4);
+                         row, limit, XE_MELLUM_EMBD, XE_MELLUM_FFN / 32, XE_MELLUM_MX_DOWN_BYTES, 0, 4);
     else
         mellum_dp4a_tile(weight + weight_offset, 0, input, output, 0, activation,
-                         row, limit, XE_MELLUM_EMBD, XE_MELLUM_FFN / 32, 1, 0, MELLUM_I8_ROWS);
+                         row, limit, XE_MELLUM_EMBD, XE_MELLUM_FFN / 32, XE_MELLUM_MX_DOWN_BYTES, 0, MELLUM_DOWN_ROWS);
 #endif
 }
 

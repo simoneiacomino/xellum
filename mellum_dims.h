@@ -15,7 +15,9 @@
 #define XE_MELLUM_FFN 896
 #define XE_MELLUM_EXPERTS 64
 #define XE_MELLUM_TOP 8
-#define XE_MELLUM_MX_SIMD_BYTES 21
+/* Bytes per output column and K32 block in the SIMD16 expert layout. */
+#define XE_MELLUM_MX_GATE_BYTES 21
+#define XE_MELLUM_MX_DOWN_BYTES 17
 #define XE_MELLUM_EPSILON 1.0e-6f
 
 #endif

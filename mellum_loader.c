@@ -104,7 +104,7 @@ typedef struct {
     uint64_t offset;
     size_t size;
     int blocks, columns, experts;
-    bool mx, packable;
+    int packed_bytes;
 } xe_mellum_bind_rec;
 
 static inline __m256i xe_mellum_expand_mx(__m128i packed);
@@ -123,17 +123,28 @@ static inline uint32_t xe_mellum_mx_sign_plane(uint32_t signs) {
 }
 
 static void xe_mellum_pack_weights(uint8_t *dst, const uint8_t *src,
-                                   int columns, int blocks, int experts, bool mx) {
-    const int bytes = mx ? 17 : 34;
-    const int packed_bytes = mx ? XE_MELLUM_MX_SIMD_BYTES : 34;
+                                   int columns, int blocks, int experts, int packed_bytes) {
+    const int bytes = packed_bytes == 34 ? 34 : 17;
     const __m128i mask = _mm_set1_epi8(15);
+    /* Down uses signed nibbles with three spare codes for 8, 12 and -12. */
+    const __m128i codes = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 5, 7,
+                                        0, 15, 14, 13, 12, 10, 8, 11);
     for (int e = 0; e < experts; ++e) {
         for (int col = 0; col < columns; col += 64) {
             for (int b = 0; b < blocks; ++b) {
                 for (int lane = 0; lane < 64; ++lane) {
                     const uint8_t *block = src +
                         (((size_t)e * columns + col + lane) * blocks + b) * bytes;
-                    if (mx) {
+                    if (packed_bytes == XE_MELLUM_MX_DOWN_BYTES) {
+                        __m128i packed = _mm_loadu_si128((const __m128i *)(block + 1));
+                        __m128i lo = _mm_shuffle_epi8(codes, _mm_and_si128(packed, mask));
+                        __m128i hi = _mm_shuffle_epi8(codes, _mm_and_si128(_mm_srli_epi16(packed, 4), mask));
+                        uint32_t words[4];
+                        _mm_storeu_si128((__m128i *)words, _mm_or_si128(lo, _mm_slli_epi16(hi, 4)));
+                        for (int k = 0; k < 4; ++k)
+                            memcpy(dst + (k * 64 + lane) * 4, words + k, 4);
+                        dst[16 * 64 + lane] = block[0];
+                    } else if (packed_bytes == XE_MELLUM_MX_GATE_BYTES) {
                         __m256i decoded = xe_mellum_expand_mx(_mm_loadu_si128((const __m128i *)(block + 1)));
                         __m128i lo = _mm_and_si128(_mm256_castsi256_si128(decoded), mask);
                         __m128i hi = _mm_and_si128(_mm256_extracti128_si256(decoded, 1), mask);
@@ -169,28 +180,27 @@ static void xe_mellum_directory(xe_engine *e, xe_cur *c, const char *path,
         const char *name;
         unsigned type, dims[3];
         size_t field;
-        bool packable;
+        int packed_bytes;
     } specs[] = {
-#define MODEL(k,t,a,b,f) {k, t, {a,b,1}, offsetof(xe_mellum_model, f), false}
-#define LAYER(k,t,a,b,n,f) {k, t, {a,b,n}, offsetof(xe_mellum_layer, f), false}
-#define PACKED_LAYER(k,t,a,b,n,f) {k, t, {a,b,n}, offsetof(xe_mellum_layer, f), \
-                                   true}
+#define MODEL(k,t,a,b,f) {k, t, {a,b,1}, offsetof(xe_mellum_model, f), 0}
+#define LAYER(k,t,a,b,n,f) {k, t, {a,b,n}, offsetof(xe_mellum_layer, f), 0}
+#define PACKED_LAYER(k,t,a,b,n,f,p) {k, t, {a,b,n}, offsetof(xe_mellum_layer, f), p}
         MODEL("token_embd.weight", Q8, XE_MELLUM_EMBD, XE_MELLUM_VOCAB, embedding),
         {"output.weight", Q8, {XE_MELLUM_EMBD, XE_MELLUM_VOCAB, 1},
-         offsetof(xe_mellum_model, output), true},
+         offsetof(xe_mellum_model, output), 34},
         MODEL("output_norm.weight", F32, XE_MELLUM_EMBD, 1, out_norm),
         LAYER("attn_norm.weight", F32, XE_MELLUM_EMBD, 1, 1, attn_norm),
         LAYER("attn_q_norm.weight", F32, XE_MELLUM_HEAD_DIM, 1, 1, q_norm),
         LAYER("attn_k_norm.weight", F32, XE_MELLUM_HEAD_DIM, 1, 1, k_norm),
         LAYER("ffn_norm.weight", F32, XE_MELLUM_EMBD, 1, 1, ffn_norm),
         LAYER("ffn_gate_inp.weight", F32, XE_MELLUM_EMBD, XE_MELLUM_EXPERTS, 1, router),
-        PACKED_LAYER("attn_q.weight", Q8, XE_MELLUM_EMBD, XE_MELLUM_QUERY, 1, q),
-        PACKED_LAYER("attn_k.weight", Q8, XE_MELLUM_EMBD, XE_MELLUM_KV, 1, k),
-        PACKED_LAYER("attn_v.weight", Q8, XE_MELLUM_EMBD, XE_MELLUM_KV, 1, v),
-        PACKED_LAYER("attn_output.weight", Q8, XE_MELLUM_QUERY, XE_MELLUM_EMBD, 1, o),
-        PACKED_LAYER("ffn_gate_exps.weight", MX, XE_MELLUM_EMBD, XE_MELLUM_FFN, XE_MELLUM_EXPERTS, gate),
-        PACKED_LAYER("ffn_up_exps.weight", MX, XE_MELLUM_EMBD, XE_MELLUM_FFN, XE_MELLUM_EXPERTS, up),
-        PACKED_LAYER("ffn_down_exps.weight", MX, XE_MELLUM_FFN, XE_MELLUM_EMBD, XE_MELLUM_EXPERTS, down)
+        PACKED_LAYER("attn_q.weight", Q8, XE_MELLUM_EMBD, XE_MELLUM_QUERY, 1, q, 34),
+        PACKED_LAYER("attn_k.weight", Q8, XE_MELLUM_EMBD, XE_MELLUM_KV, 1, k, 34),
+        PACKED_LAYER("attn_v.weight", Q8, XE_MELLUM_EMBD, XE_MELLUM_KV, 1, v, 34),
+        PACKED_LAYER("attn_output.weight", Q8, XE_MELLUM_QUERY, XE_MELLUM_EMBD, 1, o, 34),
+        PACKED_LAYER("ffn_gate_exps.weight", MX, XE_MELLUM_EMBD, XE_MELLUM_FFN, XE_MELLUM_EXPERTS, gate, XE_MELLUM_MX_GATE_BYTES),
+        PACKED_LAYER("ffn_up_exps.weight", MX, XE_MELLUM_EMBD, XE_MELLUM_FFN, XE_MELLUM_EXPERTS, up, XE_MELLUM_MX_GATE_BYTES),
+        PACKED_LAYER("ffn_down_exps.weight", MX, XE_MELLUM_FFN, XE_MELLUM_EMBD, XE_MELLUM_EXPERTS, down, XE_MELLUM_MX_DOWN_BYTES)
 #undef MODEL
 #undef LAYER
 #undef PACKED_LAYER
@@ -235,7 +245,7 @@ static void xe_mellum_directory(xe_engine *e, xe_cur *c, const char *path,
             .target = base + specs[j].field,
             .offset = xe_u64(c), .size = bytes,
             .blocks = specs[j].dims[0] / 32, .columns = specs[j].dims[1],
-            .experts = specs[j].dims[2], .mx = type == MX, .packable = specs[j].packable,
+            .experts = specs[j].dims[2], .packed_bytes = specs[j].packed_bytes,
         };
     }
     e->header_len = xe_align_up(c->pos, e->alignment);
@@ -259,12 +269,12 @@ static void xe_mellum_load(xe_engine *e, xe_cur *c, const char *path) {
     uint64_t released = e->header_len & ~UINT64_C(4095);
     for (int i = 0; i < XE_MELLUM_TENSORS; i++) {
         xe_mellum_bind_rec r = recs[i];
-        size_t bytes = e->mellum->prepacked && r.packable && r.mx
-                     ? r.size / 17 * XE_MELLUM_MX_SIMD_BYTES : r.size;
+        int packed_bytes = e->mellum->prepacked ? r.packed_bytes : 0;
+        size_t bytes = packed_bytes ? (size_t)r.columns * r.blocks * r.experts * packed_bytes : r.size;
         void *w = xe_alloc(e, bytes, XE_MEM_SHARED);
         const uint8_t *source = (const uint8_t *)e->data + r.offset;
-        if (e->mellum->prepacked && r.packable) {
-            xe_mellum_pack_weights(w, source, r.columns, r.blocks, r.experts, r.mx);
+        if (packed_bytes) {
+            xe_mellum_pack_weights(w, source, r.columns, r.blocks, r.experts, packed_bytes);
         } else {
             memcpy(w, source, r.size);
         }

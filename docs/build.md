@@ -73,8 +73,8 @@ printf '%s  %s\n' aa9cd4212c79106e2652697cdc957fc317b2740afb87017a167b42683ad3c2
 
 Use `run` for a raw text prompt and `chat` for the Instruct template. The
 Arc B390 uses XMX projections. Intel Iris Xe uses SIMD16 integer dot products
-with blockwise Q8 activations. On Iris Xe, loading the model adds about 1.29 GiB
-to the expert weights to store their signs separately. CPU decode and GPU
-prefill share these weights.
+with blockwise Q8 activations. Gate and up projections store a separate sign
+plane, adding about 0.86 GiB to the expert weights on Iris Xe. Down projections
+use 17 bytes per block of 32 weights. CPU decode and GPU prefill share these weights.
 Mellum defaults to an 8192-token context. Set `--ctx` to select a different
 capacity up to 131072 tokens.

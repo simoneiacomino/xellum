@@ -98,15 +98,16 @@ static double dot_q8(const float *weight, const _Float16 *input, int width) {
 }
 
 static uint8_t *test_pack_weight(xe_engine *e, uint8_t *original, int columns,
-                                  int width, int experts, bool mx) {
+                                  int width, int experts, int packed_bytes) {
     if (!e->mellum->prepacked) return original;
-    size_t bytes = (size_t)columns * (width / 32) * experts * (mx ? XE_MELLUM_MX_SIMD_BYTES : 34);
+    size_t bytes = (size_t)columns * (width / 32) * experts * packed_bytes;
     uint8_t *packed = xe_alloc(e, bytes, XE_MEM_SHARED);
-    xe_mellum_pack_weights(packed, original, columns, width / 32, experts, mx);
+    xe_mellum_pack_weights(packed, original, columns, width / 32, experts, packed_bytes);
     return packed;
 }
 
-static int check_cpu_packed_projection(bool mx) {
+static int check_cpu_packed_projection(int packed_bytes) {
+    const bool mx = packed_bytes != 34;
     enum { ROWS = 128, BLOCKS = 3 };
     uint8_t weights[ROWS * BLOCKS * 34], packed[sizeof weights];
     int8_t quantized[BLOCKS * 32];
@@ -114,7 +115,8 @@ static int check_cpu_packed_projection(bool mx) {
     int16_t sigma[BLOCKS] = {0};
     const xe_q8 input = {.qs = quantized, .d = scales, .sigma = sigma, .n = BLOCKS * 32};
     const int block_bytes = mx ? 17 : 34;
-    check_result result = {.name = mx ? "CPU packed MXFP4" : "CPU packed Q8_0"};
+    check_result result = {.name = packed_bytes == XE_MELLUM_MX_DOWN_BYTES ? "CPU compact MXFP4"
+                         : mx ? "CPU packed MXFP4" : "CPU packed Q8_0"};
 
     for (int b = 0; b < BLOCKS; ++b)
         for (int i = 0; i < 32; ++i) {
@@ -136,12 +138,12 @@ static int check_cpu_packed_projection(bool mx) {
                 block[3] = 0x7f;
             }
         }
-    xe_mellum_pack_weights(packed, weights, ROWS, BLOCKS, 1, mx);
+    xe_mellum_pack_weights(packed, weights, ROWS, BLOCKS, 1, packed_bytes);
 
     for (int row = 0; row < ROWS; row += 8) {
         float actual[8];
         if (mx)
-            _mm256_storeu_ps(actual, xe_mellum_prepacked_mx_dot8(packed, row, &input, BLOCKS));
+            _mm256_storeu_ps(actual, xe_mellum_prepacked_mx_dot8(packed, row, &input, BLOCKS, packed_bytes));
         else
             xe_mellum_prepacked_q8_dot8(packed, row, &input, BLOCKS, actual);
         for (int lane = 0; lane < 8; ++lane) {
@@ -166,7 +168,7 @@ static int check_dense(xe_engine *e) {
     _Float16 *scratch = xe_alloc(e, CAP * WIDTH * sizeof(*scratch), XE_MEM_SHARED);
     fill_weights(weight, COLUMNS * WIDTH / 32, 0, 123);
     fill_activation(input, CAP * WIDTH, 81);
-    uint8_t *packed_weight = test_pack_weight(e, weight, COLUMNS, WIDTH, 1, false);
+    uint8_t *packed_weight = test_pack_weight(e, weight, COLUMNS, WIDTH, 1, 34);
     for (size_t s = 0; s < sizeof sizes / sizeof sizes[0]; ++s) {
         const int rows = sizes[s];
         for (size_t i = 0; i < CAP * COLUMNS; ++i) out[i] = NAN;
@@ -226,9 +228,9 @@ static int check_routed(xe_engine *e) {
     for (size_t i = 0; i < CAP * MID; ++i) mid[i] = (_Float16)NAN;
     for (size_t i = 0; i < CAP * INPUT; ++i) out[i] = NAN;
 
-    uint8_t *packed_gate = test_pack_weight(e, gate, MID, INPUT, EXPERTS, true);
-    uint8_t *packed_up = test_pack_weight(e, up, MID, INPUT, EXPERTS, true);
-    uint8_t *packed_down = test_pack_weight(e, down, INPUT, MID, EXPERTS, true);
+    uint8_t *packed_gate = test_pack_weight(e, gate, MID, INPUT, EXPERTS, XE_MELLUM_MX_GATE_BYTES);
+    uint8_t *packed_up = test_pack_weight(e, up, MID, INPUT, EXPERTS, XE_MELLUM_MX_GATE_BYTES);
+    uint8_t *packed_down = test_pack_weight(e, down, INPUT, MID, EXPERTS, XE_MELLUM_MX_DOWN_BYTES);
     _Float16 *scratch = xe_alloc(e, CAP * INPUT * sizeof(*scratch), XE_MEM_SHARED);
     _Float16 *packed_input = xe_alloc(e, CAP * INPUT * sizeof(*packed_input), XE_MEM_SHARED);
     int *packed_to_route = xe_alloc(e, CAP * sizeof(*packed_to_route), XE_MEM_SHARED);
@@ -320,8 +322,9 @@ static int check_routed(xe_engine *e) {
 }
 
 int main(void) {
-    const int cpu_dense_failed = check_cpu_packed_projection(false);
-    const int cpu_expert_failed = check_cpu_packed_projection(true);
+    const int cpu_dense_failed = check_cpu_packed_projection(34);
+    const int cpu_expert_failed = check_cpu_packed_projection(XE_MELLUM_MX_GATE_BYTES);
+    const int cpu_down_failed = check_cpu_packed_projection(XE_MELLUM_MX_DOWN_BYTES);
     xe_engine *e = calloc(1, sizeof(*e));
     xe_mellum_model *model = calloc(1, sizeof(*model));
     if (!e || !model) xe_fatal("out of memory initializing Mellum projection test");
@@ -335,5 +338,5 @@ int main(void) {
     xe_gpu_destroy(e);
     free(model);
     free(e);
-    return cpu_dense_failed || cpu_expert_failed || dense_failed || routed_failed;
+    return cpu_dense_failed || cpu_expert_failed || cpu_down_failed || dense_failed || routed_failed;
 }

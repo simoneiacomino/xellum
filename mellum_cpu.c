@@ -156,18 +156,33 @@ static void xe_mellum_prepacked_q8_dot8(const uint8_t *weights, size_t row,
 
 /* The SIMD64 layout stores adjacent outputs contiguously in each word plane.
  * Accumulate eight independent output rows in order across the K32 blocks. */
-static __m256 xe_mellum_prepacked_mx_dot8(const uint8_t *weights, size_t row,
-                                          const xe_q8 *input, int blocks) {
+static inline __attribute__((always_inline)) __m256 xe_mellum_prepacked_mx_dot8(
+        const uint8_t *weights, size_t row, const xe_q8 *input, int blocks, int packed_bytes) {
+    const bool compact = packed_bytes == XE_MELLUM_MX_DOWN_BYTES;
     const int lane = row & 63;
-    const uint8_t *block = weights + (row - lane) * blocks * XE_MELLUM_MX_SIMD_BYTES;
+    const uint8_t *block = weights + (row - lane) * blocks * packed_bytes;
     const __m256i nibble = _mm256_set1_epi32(0x0f0f0f0f);
     const __m256i bias_bit = _mm256_set1_epi32(0x10101010);
+    const __m128i values = _mm_setr_epi8(16, 17, 18, 19, 20, 24, 22, 28,
+                                           8,  0, 10,  4, 12, 13, 14, 15);
+    const __m256i lut = _mm256_broadcastsi128_si256(values);
     const __m256i one = _mm256_set1_epi32(1);
     __m256 sum = _mm256_setzero_ps();
 
-    for (int b = 0; b < blocks; ++b, block += 64 * XE_MELLUM_MX_SIMD_BYTES) {
+    /* Two eight-row dots share each cache line of a gate or up weight plane. */
+    enum { PREFETCH_BLOCKS = 4, PLANE_BYTES = 64 * 4 };
+    const int prefetch_end = !compact && lane % 16 == 0 ? blocks - PREFETCH_BLOCKS : 0;
+    for (int b = 0; b < blocks; ++b, block += 64 * packed_bytes) {
+        if (b < prefetch_end) {
+            const uint8_t *future = block + PREFETCH_BLOCKS * 64 * packed_bytes;
+            #pragma GCC unroll 5
+            for (int plane = 0; plane < 5; ++plane)
+                __builtin_prefetch(future + lane * 4 + plane * PLANE_BYTES, 0, 3);
+            if (lane == 0) __builtin_prefetch(future + 5 * PLANE_BYTES, 0, 3);
+        }
         const uint8_t *words = block + lane * 4;
-        __m256i signs = _mm256_loadu_si256((const __m256i *)(words + 4 * 64 * 4));
+        __m256i signs = compact ? _mm256_setzero_si256()
+                                : _mm256_loadu_si256((const __m256i *)(words + 4 * 64 * 4));
         __m256i positive = _mm256_xor_si256(signs, _mm256_set1_epi32(-1));
         __m256i lo_signs = _mm256_slli_epi32(positive, 4);
         __m256i integer = _mm256_set1_epi32(-16 * (int)input->sigma[b]);
@@ -175,19 +190,22 @@ static __m256 xe_mellum_prepacked_mx_dot8(const uint8_t *weights, size_t row,
         #pragma GCC unroll 4
         for (int chunk = 0; chunk < 4; ++chunk) {
             __m256i packed = _mm256_loadu_si256((const __m256i *)(words + chunk * 64 * 4));
-            /* Adding 16 to each signed weight sets bit 4 only for
-             * nonnegative weights. The bias is canceled in integer. */
-            __m256i lo_bias = _mm256_and_si256(_mm256_srli_epi32(lo_signs, chunk), bias_bit);
-            __m256i hi_bias = _mm256_and_si256(_mm256_srli_epi32(positive, chunk), bias_bit);
-            __m256i lo = _mm256_or_si256(_mm256_and_si256(packed, nibble), lo_bias);
-            __m256i hi = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(packed, 4), nibble),
-                                          hi_bias);
+            __m256i lo = _mm256_and_si256(packed, nibble);
+            __m256i hi = _mm256_and_si256(_mm256_srli_epi16(packed, 4), nibble);
+            if (compact) {
+                lo = _mm256_shuffle_epi8(lut, lo);
+                hi = _mm256_shuffle_epi8(lut, hi);
+            } else {
+                /* Adding 16 sets bit 4 only for nonnegative weights. */
+                lo = _mm256_or_si256(lo, _mm256_and_si256(_mm256_srli_epi32(lo_signs, chunk), bias_bit));
+                hi = _mm256_or_si256(hi, _mm256_and_si256(_mm256_srli_epi32(positive, chunk), bias_bit));
+            }
             __m256i qlo = _mm256_set1_epi32((int)xe_load_u32(q + chunk * 4));
             __m256i qhi = _mm256_set1_epi32((int)xe_load_u32(q + chunk * 4 + 16));
             integer = _mm256_dpbusd_epi32(integer, lo, qlo);
             integer = _mm256_dpbusd_epi32(integer, hi, qhi);
         }
-        const uint8_t *exp = block + 20 * 64 + lane;
+        const uint8_t *exp = block + (packed_bytes - 1) * 64 + lane;
         __m256i exponents = _mm256_cvtepu8_epi32(_mm_loadu_si64(exp));
         __m256i normal = _mm256_slli_epi32(_mm256_sub_epi32(exponents, one), 23);
         __m256i subnormal = _mm256_sllv_epi32(_mm256_set1_epi32(0x00200000), exponents);
@@ -352,8 +370,10 @@ static void xe_mellum_expert_gate_phase(xe_session *s, const void *opaque, int w
         if (prepacked) {
             for (int j = 0; j < 32; j += 8) {
                 float gate[8], up[8];
-                _mm256_storeu_ps(gate, xe_mellum_prepacked_mx_dot8(layer->gate, row + j, &input, blocks));
-                _mm256_storeu_ps(up, xe_mellum_prepacked_mx_dot8(layer->up, row + j, &input, blocks));
+                _mm256_storeu_ps(gate, xe_mellum_prepacked_mx_dot8(
+                    layer->gate, row + j, &input, blocks, XE_MELLUM_MX_GATE_BYTES));
+                _mm256_storeu_ps(up, xe_mellum_prepacked_mx_dot8(
+                    layer->up, row + j, &input, blocks, XE_MELLUM_MX_GATE_BYTES));
                 for (int k = 0; k < 8; ++k)
                     activated[j + k] = (gate[k] / (1.0f + expf(-gate[k]))) * up[k];
             }
@@ -383,13 +403,13 @@ static void xe_mellum_expert_down_phase(xe_session *s, const void *opaque, int w
     for (int j = 0; j < XE_MELLUM_TOP; j++) {
         inputs[j] = xe_mellum_cpu_expert_input(&cpu->expert_input[j]);
         size_t row = (size_t)cpu->experts[j] * XE_MELLUM_EMBD;
-        weights[j] = layer->down + row * blocks * (prepacked ? XE_MELLUM_MX_SIMD_BYTES : 17);
+        weights[j] = layer->down + row * blocks * 17;
     }
     for (int i = begin; i < end; i += step) {
         if (prepacked) {
             __m256 sum = _mm256_setzero_ps();
             for (int j = 0; j < XE_MELLUM_TOP; ++j) {
-                __m256 down = xe_mellum_prepacked_mx_dot8(weights[j], i, &inputs[j], blocks);
+                __m256 down = xe_mellum_prepacked_mx_dot8(weights[j], i, &inputs[j], blocks, XE_MELLUM_MX_DOWN_BYTES);
                 sum = _mm256_add_ps(sum, _mm256_mul_ps(_mm256_set1_ps(cpu->weights[j]), down));
             }
             __m256 hidden = _mm256_loadu_ps(cpu->hidden + i);

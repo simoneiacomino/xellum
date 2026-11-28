@@ -106,6 +106,56 @@ static uint8_t *test_pack_weight(xe_engine *e, uint8_t *original, int columns,
     return packed;
 }
 
+static int check_cpu_packed_projection(bool mx) {
+    enum { ROWS = 128, BLOCKS = 3 };
+    uint8_t weights[ROWS * BLOCKS * 34], packed[sizeof weights];
+    int8_t quantized[BLOCKS * 32];
+    _Float16 scales[BLOCKS] = {0.5f, 0.25f, 0.75f};
+    int16_t sigma[BLOCKS] = {0};
+    const xe_q8 input = {.qs = quantized, .d = scales, .sigma = sigma, .n = BLOCKS * 32};
+    const int block_bytes = mx ? 17 : 34;
+    check_result result = {.name = mx ? "CPU packed MXFP4" : "CPU packed Q8_0"};
+
+    for (int b = 0; b < BLOCKS; ++b)
+        for (int i = 0; i < 32; ++i) {
+            int value = 3 * i - 50 + 7 * b;
+            quantized[32 * b + i] = (int8_t)value;
+            sigma[b] += value;
+        }
+    fill_weights(weights, ROWS * BLOCKS, mx, 1234);
+    for (int row = 0; row < ROWS; ++row)
+        for (int b = 0; b < BLOCKS; ++b) {
+            uint8_t *block = weights + (row * BLOCKS + b) * block_bytes;
+            if (mx) {
+                /* Keep these rows entirely in the low exponent range so that
+                 * a normal-sized block cannot hide a subnormal contribution. */
+                if (row % 4 < 2) block[0] = row % 2;
+                block[1] = 0xf7;
+            } else {
+                block[2] = 0x80;
+                block[3] = 0x7f;
+            }
+        }
+    xe_mellum_pack_weights(packed, weights, ROWS, BLOCKS, 1, mx);
+
+    for (int row = 0; row < ROWS; row += 8) {
+        float actual[8];
+        if (mx)
+            _mm256_storeu_ps(actual, xe_mellum_prepacked_mx_dot8(packed, row, &input, BLOCKS));
+        else
+            xe_mellum_prepacked_q8_dot8(packed, row, &input, BLOCKS, actual);
+        for (int lane = 0; lane < 8; ++lane) {
+            const uint8_t *weight = weights + (row + lane) * BLOCKS * block_bytes;
+            const float expected = mx ? xe_mellum_mx_dot(weight, &input, BLOCKS)
+                                      : xe_mellum_q8_dot(weight, &input, BLOCKS);
+            if (memcmp(&actual[lane], &expected, sizeof expected) && result.failures++ < 4)
+                fprintf(stderr, "%s row %d actual=%a expected=%a\n",
+                        result.name, row + lane, actual[lane], expected);
+        }
+    }
+    return report(result);
+}
+
 static int check_dense(xe_engine *e) {
     enum { WIDTH = 96, COLUMNS = 128, CAP = 97 };
     static const int sizes[] = {1, 4, 7, 8, 15, 16, 17, 31, 32, 33, 47, 65};
@@ -270,6 +320,8 @@ static int check_routed(xe_engine *e) {
 }
 
 int main(void) {
+    const int cpu_dense_failed = check_cpu_packed_projection(false);
+    const int cpu_expert_failed = check_cpu_packed_projection(true);
     xe_engine *e = calloc(1, sizeof(*e));
     xe_mellum_model *model = calloc(1, sizeof(*model));
     if (!e || !model) xe_fatal("out of memory initializing Mellum projection test");
@@ -283,5 +335,5 @@ int main(void) {
     xe_gpu_destroy(e);
     free(model);
     free(e);
-    return dense_failed || routed_failed;
+    return cpu_dense_failed || cpu_expert_failed || dense_failed || routed_failed;
 }

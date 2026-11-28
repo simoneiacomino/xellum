@@ -129,50 +129,74 @@ static float xe_mellum_mx_dot(const uint8_t *row, const xe_q8 *input, int blocks
     return sum;
 }
 
-static float xe_mellum_prepacked_q8_dot(const uint8_t *weights, size_t row,
-                                        const xe_q8 *input, int blocks) {
+/* The prepacked Q8 layout puts adjacent output rows in adjacent dwords. */
+static void xe_mellum_prepacked_q8_dot8(const uint8_t *weights, size_t row,
+                                        const xe_q8 *input, int blocks, float *out) {
     const int lane = row % 64;
     const uint8_t *block = weights + (row - lane) * blocks * 34;
-    const __m256i planes = _mm256_setr_epi32(0, 64, 128, 192, 256, 320, 384, 448);
-    float sum = 0.0f;
+    const __m256i sign = _mm256_set1_epi8((char)0x80);
+    __m256 sum = _mm256_setzero_ps();
     for (int b = 0; b < blocks; b++, block += 64 * 34) {
-        __m256i weight = _mm256_i32gather_epi32((const int *)block + lane, planes, 4);
-        int dot = xe_mellum_dot_bytes(weight, input->qs + 32 * b);
-        const uint8_t *scale = block + 8 * 64 * 4 + 2 * lane;
-        sum += (xe_mellum_half_scale(scale) * (float)input->d[b]) * dot;
+        /* VNNI consumes unsigned weights, so correct for the bias of 128. */
+        __m256i dot = _mm256_set1_epi32(-128 * (int)input->sigma[b]);
+        for (int k = 0; k < 8; ++k) {
+            int32_t activation = (int32_t)xe_load_u32(input->qs + b * 32 + k * 4);
+            const __m256i weight = _mm256_loadu_si256(
+                (const __m256i *)(block + (k * 64 + lane) * 4));
+            dot = _mm256_dpbusd_epi32(dot, _mm256_xor_si256(weight, sign),
+                                      _mm256_set1_epi32(activation));
+        }
+        const __m128i half = _mm_loadu_si128((const __m128i *)(block + 32 * 64 + 2 * lane));
+        const __m256 scale = _mm256_mul_ps(_mm256_cvtph_ps(half),
+                                            _mm256_set1_ps((float)input->d[b]));
+        sum = _mm256_add_ps(sum, _mm256_mul_ps(scale, _mm256_cvtepi32_ps(dot)));
     }
-    return sum;
+    _mm256_storeu_ps(out, sum);
 }
 
-static float xe_mellum_prepacked_mx_dot(const uint8_t *weights, size_t row,
-                                        const xe_q8 *input, int blocks) {
-    const int lane = row % 64;
+/* The SIMD64 layout stores adjacent outputs contiguously in each word plane.
+ * Accumulate eight independent output rows in order across the K32 blocks. */
+static __m256 xe_mellum_prepacked_mx_dot8(const uint8_t *weights, size_t row,
+                                          const xe_q8 *input, int blocks) {
+    const int lane = row & 63;
     const uint8_t *block = weights + (row - lane) * blocks * XE_MELLUM_MX_SIMD_BYTES;
-    const __m128i planes = _mm_setr_epi32(0, 64, 128, 192);
-    const __m256i groups = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-    const __m256i shifts = _mm256_setr_epi32(0, 0, 0, 0, 4, 4, 4, 4);
     const __m256i nibble = _mm256_set1_epi32(0x0f0f0f0f);
-    const __m256i signs = _mm256_set1_epi32(0x01010101);
-    float sum = 0.0f;
-    for (int b = 0; b < blocks; b++, block += 64 * XE_MELLUM_MX_SIMD_BYTES) {
-        __m128i packed = _mm_i32gather_epi32((const int *)block + lane, planes, 4);
-        int sign_word;
-        memcpy(&sign_word, block + (4 * 64 + lane) * 4, 4);
-        __m256i masked = _mm256_and_si256(_mm256_srlv_epi32(_mm256_broadcastsi128_si256(packed), shifts), nibble);
-        __m256i sign = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(sign_word), groups), signs);
-        __m256i high = _mm256_sub_epi32(_mm256_slli_epi32(sign, 8), _mm256_slli_epi32(sign, 4));
-        int dot = xe_mellum_dot_bytes(_mm256_or_si256(masked, high), input->qs + 32 * b);
-        uint8_t exponent = block[20 * 64 + lane];
-        sum += (xe_mellum_mx_scale(exponent) * (float)input->d[b]) * dot;
+    const __m256i bias_bit = _mm256_set1_epi32(0x10101010);
+    const __m256i one = _mm256_set1_epi32(1);
+    __m256 sum = _mm256_setzero_ps();
+
+    for (int b = 0; b < blocks; ++b, block += 64 * XE_MELLUM_MX_SIMD_BYTES) {
+        const uint8_t *words = block + lane * 4;
+        __m256i signs = _mm256_loadu_si256((const __m256i *)(words + 4 * 64 * 4));
+        __m256i positive = _mm256_xor_si256(signs, _mm256_set1_epi32(-1));
+        __m256i lo_signs = _mm256_slli_epi32(positive, 4);
+        __m256i integer = _mm256_set1_epi32(-16 * (int)input->sigma[b]);
+        const int8_t *q = input->qs + b * 32;
+        #pragma GCC unroll 4
+        for (int chunk = 0; chunk < 4; ++chunk) {
+            __m256i packed = _mm256_loadu_si256((const __m256i *)(words + chunk * 64 * 4));
+            /* Adding 16 to each signed weight sets bit 4 only for
+             * nonnegative weights. The bias is canceled in integer. */
+            __m256i lo_bias = _mm256_and_si256(_mm256_srli_epi32(lo_signs, chunk), bias_bit);
+            __m256i hi_bias = _mm256_and_si256(_mm256_srli_epi32(positive, chunk), bias_bit);
+            __m256i lo = _mm256_or_si256(_mm256_and_si256(packed, nibble), lo_bias);
+            __m256i hi = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(packed, 4), nibble),
+                                          hi_bias);
+            __m256i qlo = _mm256_set1_epi32((int)xe_load_u32(q + chunk * 4));
+            __m256i qhi = _mm256_set1_epi32((int)xe_load_u32(q + chunk * 4 + 16));
+            integer = _mm256_dpbusd_epi32(integer, lo, qlo);
+            integer = _mm256_dpbusd_epi32(integer, hi, qhi);
+        }
+        const uint8_t *exp = block + 20 * 64 + lane;
+        __m256i exponents = _mm256_cvtepu8_epi32(_mm_loadu_si64(exp));
+        __m256i normal = _mm256_slli_epi32(_mm256_sub_epi32(exponents, one), 23);
+        __m256i subnormal = _mm256_sllv_epi32(_mm256_set1_epi32(0x00200000), exponents);
+        __m256 block_scale = _mm256_castsi256_ps(_mm256_blendv_epi8(normal, subnormal,
+            _mm256_cmpgt_epi32(_mm256_set1_epi32(2), exponents)));
+        __m256 scale = _mm256_mul_ps(block_scale, _mm256_set1_ps((float)input->d[b]));
+        sum = _mm256_add_ps(sum, _mm256_mul_ps(scale, _mm256_cvtepi32_ps(integer)));
     }
     return sum;
-}
-
-static inline float xe_mellum_mx_weight_dot(const uint8_t *weights, size_t row,
-                                            const xe_q8 *input, int blocks, bool prepacked) {
-    if (prepacked)
-        return xe_mellum_prepacked_mx_dot(weights, row, input, blocks);
-    return xe_mellum_mx_dot(weights + row * blocks * 17, input, blocks);
 }
 
 static void xe_mellum_embedding(const xe_mellum_model *model, int32_t token, float *hidden) {
@@ -202,18 +226,23 @@ static void xe_mellum_project_phase(xe_session *s, const void *opaque, int worke
     int total = 0;
     for (int i = 0; i < args->count; i++)
         total += args->projections[i].rows;
-    int begin = total * worker / workers;
-    int end = total * (worker + 1) / workers;
-    int row_bytes = args->blocks * 34;
     bool prepacked = s->engine->mellum->prepacked;
+    /* All prepacked projections consist of complete 64-row tiles. */
+    int step = prepacked ? 8 : 1;
+    int begin = (total / step * worker / workers) * step;
+    int end = (total / step * (worker + 1) / workers) * step;
+    int row_bytes = args->blocks * 34;
     for (int i = 0; i < args->count; i++) {
         const xe_mellum_projection *op = &args->projections[i];
         int lo = begin > 0 ? begin : 0;
         int hi = end < op->rows ? end : op->rows;
-        for (int row = lo; row < hi; row++)
-            op->out[row] = prepacked
-                         ? xe_mellum_prepacked_q8_dot(op->weight, row, &input, args->blocks)
-                         : xe_mellum_q8_dot(op->weight + (size_t)row * row_bytes, &input, args->blocks);
+        if (prepacked) {
+            for (int row = lo; row < hi; row += 8)
+                xe_mellum_prepacked_q8_dot8(op->weight, row, &input, args->blocks, op->out + row);
+        } else {
+            for (int row = lo; row < hi; row++)
+                op->out[row] = xe_mellum_q8_dot(op->weight + (size_t)row * row_bytes, &input, args->blocks);
+        }
         begin -= op->rows;
         end -= op->rows;
     }
@@ -320,10 +349,21 @@ static void xe_mellum_expert_gate_phase(xe_session *s, const void *opaque, int w
         int block = i % units;
         size_t row = (size_t)cpu->experts[route] * XE_MELLUM_FFN + 32 * block;
         float activated[32];
-        for (int j = 0; j < 32; j++) {
-            float g = xe_mellum_mx_weight_dot(layer->gate, row + j, &input, blocks, prepacked);
-            float u = xe_mellum_mx_weight_dot(layer->up, row + j, &input, blocks, prepacked);
-            activated[j] = (g / (1.0f + expf(-g))) * u;
+        if (prepacked) {
+            for (int j = 0; j < 32; j += 8) {
+                float gate[8], up[8];
+                _mm256_storeu_ps(gate, xe_mellum_prepacked_mx_dot8(layer->gate, row + j, &input, blocks));
+                _mm256_storeu_ps(up, xe_mellum_prepacked_mx_dot8(layer->up, row + j, &input, blocks));
+                for (int k = 0; k < 8; ++k)
+                    activated[j + k] = (gate[k] / (1.0f + expf(-gate[k]))) * up[k];
+            }
+        } else {
+            for (int j = 0; j < 32; j++) {
+                size_t offset = (row + j) * blocks * 17;
+                float g = xe_mellum_mx_dot(layer->gate + offset, &input, blocks);
+                float u = xe_mellum_mx_dot(layer->up + offset, &input, blocks);
+                activated[j] = (g / (1.0f + expf(-g))) * u;
+            }
         }
         xe_q8 out = xe_mellum_cpu_expert_input(&cpu->expert_input[route]);
         xe_quantize_q8_block_at(activated, &out, block);
@@ -334,20 +374,31 @@ static void xe_mellum_expert_down_phase(xe_session *s, const void *opaque, int w
     const xe_mellum_layer *layer = opaque;
     struct xe_mellum_cpu *cpu = s->mellum_cpu;
     const int blocks = XE_MELLUM_FFN / 32;
-    int begin = XE_MELLUM_EMBD * worker / workers;
-    int end = XE_MELLUM_EMBD * (worker + 1) / workers;
+    bool prepacked = s->engine->mellum->prepacked;
+    int step = prepacked ? 8 : 1;
+    int begin = (XE_MELLUM_EMBD / step * worker / workers) * step;
+    int end = (XE_MELLUM_EMBD / step * (worker + 1) / workers) * step;
     xe_q8 inputs[XE_MELLUM_TOP];
     const uint8_t *weights[XE_MELLUM_TOP];
-    bool prepacked = s->engine->mellum->prepacked;
     for (int j = 0; j < XE_MELLUM_TOP; j++) {
         inputs[j] = xe_mellum_cpu_expert_input(&cpu->expert_input[j]);
         size_t row = (size_t)cpu->experts[j] * XE_MELLUM_EMBD;
         weights[j] = layer->down + row * blocks * (prepacked ? XE_MELLUM_MX_SIMD_BYTES : 17);
     }
-    for (int i = begin; i < end; i++) {
+    for (int i = begin; i < end; i += step) {
+        if (prepacked) {
+            __m256 sum = _mm256_setzero_ps();
+            for (int j = 0; j < XE_MELLUM_TOP; ++j) {
+                __m256 down = xe_mellum_prepacked_mx_dot8(weights[j], i, &inputs[j], blocks);
+                sum = _mm256_add_ps(sum, _mm256_mul_ps(_mm256_set1_ps(cpu->weights[j]), down));
+            }
+            __m256 hidden = _mm256_loadu_ps(cpu->hidden + i);
+            _mm256_storeu_ps(cpu->hidden + i, _mm256_add_ps(hidden, sum));
+            continue;
+        }
         float sum = 0.0f;
         for (int j = 0; j < XE_MELLUM_TOP; j++) {
-            float down = xe_mellum_mx_weight_dot(weights[j], i, &inputs[j], blocks, prepacked);
+            float down = xe_mellum_mx_dot(weights[j] + (size_t)i * blocks * 17, &inputs[j], blocks);
             sum += cpu->weights[j] * down;
         }
         cpu->hidden[i] += sum;

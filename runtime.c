@@ -145,7 +145,7 @@ struct runtime {
 };
 
 static void runtime_shadow_drop(runtime *w);
-static uint32_t runtime_turn(const conversation *c);
+static uint32_t runtime_turn(const runtime *w, const conversation *c);
 static const char *runtime_tool_name_of(conversation *c,uint64_t call_id);
 static runtime_status runtime_budget_check(runtime *w,uint64_t total);
 static void runtime_settings_defaults(conversation_settings *settings);
@@ -638,7 +638,7 @@ static runtime_status runtime_visual_append(runtime *w,const runtime_message *me
     conversation *c=w->current;
     const char *tool=NULL;
     if(message->kind==RUNTIME_MESSAGE_TOOL_RESULT) {
-        if(runtime_turn(c)!=PROFILE_TURN_OPEN)return runtime_fail(w,RUNTIME_INVALID_ARGUMENT,"no open model turn for a tool result");
+        if(runtime_turn(w, c)!=PROFILE_TURN_OPEN)return runtime_fail(w,RUNTIME_INVALID_ARGUMENT,"no open model turn for a tool result");
         tool=runtime_tool_name_of(c,message->call_id);
         if(!tool)return runtime_fail(w,RUNTIME_INVALID_ARGUMENT,"unknown tool call id");
     } else if(message->kind!=RUNTIME_MESSAGE_USER)
@@ -648,7 +648,7 @@ static runtime_status runtime_visual_append(runtime *w,const runtime_message *me
     uint64_t tokens;conversation_tokens(c,&tokens);
     runtime_visual_begin(w);
     profile_render render;uint8_t *payload=NULL;size_t size=0;uint32_t offset;
-    status=runtime_visual_prepare(w,message,tool,runtime_turn(c),tokens,&render,&payload,&size,NULL,&offset);
+    status=runtime_visual_prepare(w,message,tool,runtime_turn(w, c),tokens,&render,&payload,&size,NULL,&offset);
     if(status!=RUNTIME_OK){runtime_visual_prune(w);return status;}
     conversation_block blocks[2]={
         {CONVERSATION_BLOCK_TEXT,message->text?message->text:"",message->text?strlen(message->text):0},
@@ -726,8 +726,20 @@ runtime_status runtime_open_with_budget(runtime **out, xe_engine *engine, const 
         }
         state_dir = state_path;
     }
-    conversation_status opened = conversation_store_open(&w->cstore,
-                                                         state_dir);
+    char model_state[4096];
+    const char *store_dir = state_dir;
+    if (xe_engine_is_mellum(engine)) {
+        /* Persisted transcripts contain model-specific token IDs. */
+        int n = snprintf(model_state, sizeof model_state, "%s/mellum", state_dir);
+        if (state_dir[0] != '/' || n < 0 || (size_t)n >= sizeof model_state) {
+            profile_close(w->prof);
+            free(w);
+            return RUNTIME_INVALID_ARGUMENT;
+        }
+        store_dir = model_state;
+        cache_budget = 0;
+    }
+    conversation_status opened = conversation_store_open(&w->cstore, store_dir);
     if (opened != CONVERSATION_OK) {
         runtime_status status = runtime_from_conversation(w, opened);
         profile_close(w->prof);
@@ -753,8 +765,11 @@ runtime_status runtime_open_with_budget(runtime **out, xe_engine *engine, const 
             }
         }
     }
-    int vision_path=snprintf(w->vision_cache_dir,sizeof w->vision_cache_dir,"%s/vision-v1",cache_dir?cache_dir:state_dir);
-    if(!cache_budget||vision_path<0||(size_t)vision_path>=sizeof w->vision_cache_dir)w->vision_cache_dir[0]=0;
+    const char *vision_root = cache_dir ? cache_dir : state_dir;
+    if (cache_budget && strlen(vision_root) + sizeof "/vision-v1" <= sizeof w->vision_cache_dir) {
+        strcpy(w->vision_cache_dir, vision_root);
+        strcat(w->vision_cache_dir, "/vision-v1");
+    }
     *out = w;
     return RUNTIME_OK;
 }
@@ -936,7 +951,8 @@ runtime_status runtime_describe(runtime *w, runtime_info *out) {
     out->context_window = w->context;
     out->max_output = w->context;
     out->kvstore = w->kv != NULL;
-    out->reasoning = 1;
+    out->reasoning = !xe_engine_is_mellum(w->engine);
+    out->tools = !xe_engine_is_mellum(w->engine);
     out->vision = xe_engine_vision_fingerprint(w->engine)!=NULL && (w->context==65536||w->context==131072);
     return RUNTIME_OK;
 }
@@ -970,7 +986,7 @@ static void runtime_render_copy_free(runtime_render_copy *copy) {
     memset(copy, 0, sizeof *copy);
 }
 
-static uint32_t runtime_turn(const conversation *c) {
+static uint32_t runtime_turn(const runtime *w, const conversation *c) {
     uint64_t count = conversation_visible_count(c);
     if (!count) return PROFILE_TURN_PADDED;
     const conversation_event *last = conversation_event_at(
@@ -981,7 +997,7 @@ static uint32_t runtime_turn(const conversation *c) {
         if (last->role != CONVERSATION_ROLE_ASSISTANT)
             return PROFILE_TURN_PADDED;
         if (last->token_count &&
-            last->tokens[last->token_count - 1] == 106)
+            last->tokens[last->token_count - 1] == xe_eot_id(w->engine))
             return PROFILE_TURN_BARE;
         return PROFILE_TURN_OPEN;
     case CONVERSATION_EVENT_TOOL_RESULT:
@@ -1071,12 +1087,14 @@ static runtime_status runtime_append_system_event(runtime *w, conversation *c,
     runtime_render_copy primary;
     if (!runtime_render_copy_set(&primary, &render))
         return runtime_fail(w, RUNTIME_NOMEM, "out of memory");
-    status = runtime_from_profile(
-        w, profile_render_system(w->prof, system, tools, tool_count, 1,
-                                 &render));
-    if (status != RUNTIME_OK) {
-        runtime_render_copy_free(&primary);
-        return status;
+    render = (profile_render){0};
+    if (!xe_engine_is_mellum(w->engine)) {
+        status = runtime_from_profile(
+            w, profile_render_system(w->prof, system, tools, tool_count, 1, &render));
+        if (status != RUNTIME_OK) {
+            runtime_render_copy_free(&primary);
+            return status;
+        }
     }
     conversation_block blocks[2];
     uint32_t block_count = 1;
@@ -1279,7 +1297,7 @@ static void runtime_open_report_fill(runtime *w, runtime_open_report *out) {
     out->token_count = tokens;
     out->marker = visible ? conversation_visible_index(c, visible - 1)
                           : RUNTIME_MARKER_NONE;
-    out->turn_open = runtime_turn(c) == PROFILE_TURN_OPEN;
+    out->turn_open = runtime_turn(w, c) == PROFILE_TURN_OPEN;
     kvstore_id snapshot;
     uint64_t boundary = 0;
     int has_snapshot = runtime_best_snapshot(w, c, tokens, &snapshot, &boundary) == RUNTIME_OK;
@@ -1483,7 +1501,7 @@ runtime_status runtime_append(runtime *w, const runtime_message *message,
         if (!message->text)
             return runtime_fail(w, RUNTIME_INVALID_ARGUMENT, "missing text");
         status = runtime_from_profile(
-            w, profile_render_user(w->prof, message->text, runtime_turn(c),
+            w, profile_render_user(w->prof, message->text, runtime_turn(w, c),
                                    &render));
         if (status != RUNTIME_OK) return status;
         status = runtime_budget_check(w, tokens + render.token_count);
@@ -1498,7 +1516,7 @@ runtime_status runtime_append(runtime *w, const runtime_message *message,
         runtime_shadow_poll(w, 1);
         if (!message->text)
             return runtime_fail(w, RUNTIME_INVALID_ARGUMENT, "missing text");
-        if (runtime_turn(c) != PROFILE_TURN_OPEN)
+        if (runtime_turn(w, c) != PROFILE_TURN_OPEN)
             return runtime_fail(w, RUNTIME_INVALID_ARGUMENT,
                              "no open model turn for a tool result");
         const char *name = runtime_tool_name_of(c, message->call_id);
@@ -1555,8 +1573,12 @@ static void runtime_settings_defaults(conversation_settings *settings) {
     settings->reasoning_budget = -1;
 }
 
-static int runtime_params_valid(const runtime_gen_params *params) {
+static int runtime_params_valid(const runtime *w, const runtime_gen_params *params) {
     if (!params) return 1;
+    if (xe_engine_is_mellum(w->engine) &&
+        ((params->reasoning_set && params->reasoning_effort != CONVERSATION_REASONING_OFF) ||
+         params->reasoning_history_set || params->reasoning_budget_set))
+        return 0;
     if (params->reasoning_set &&
         params->reasoning_effort > CONVERSATION_REASONING_MAX)
         return 0;
@@ -1754,7 +1776,7 @@ runtime_status runtime_generate(runtime *w, const runtime_gen_params *params) {
         return runtime_fail(w, RUNTIME_BUSY, "generation in progress");
     if (!w->has_current)
         return runtime_fail(w, RUNTIME_SESSION_NOT_FOUND, "no open session");
-    if (!runtime_params_valid(params))
+    if (!runtime_params_valid(w, params))
         return runtime_fail(w, RUNTIME_INVALID_ARGUMENT,
                          "invalid reasoning settings");
     conversation *c = w->current;
@@ -1800,7 +1822,7 @@ runtime_status runtime_generate(runtime *w, const runtime_gen_params *params) {
     uint64_t tokens;
     const int32_t *projection = conversation_tokens(c, &tokens);
     profile_render render;
-    uint32_t turn = runtime_turn(c);
+    uint32_t turn = runtime_turn(w, c);
     int after_tool = runtime_after_tool(c);
     int reasoning_open =
         settings.reasoning_effort != CONVERSATION_REASONING_OFF &&
@@ -1866,7 +1888,7 @@ static runtime_status runtime_ephemeral_generate_impl(runtime *w, const char *sy
     if (!w) return RUNTIME_INVALID_ARGUMENT;
     if (w->gen_kind != RUNTIME_GEN_NONE)
         return runtime_fail(w, RUNTIME_BUSY, "generation in progress");
-    if (!runtime_params_valid(params))
+    if (!runtime_params_valid(w, params))
         return runtime_fail(w, RUNTIME_INVALID_ARGUMENT,
                          "invalid reasoning settings");
     runtime_status status = runtime_prompt_reserve(w);
@@ -1886,8 +1908,8 @@ static runtime_status runtime_ephemeral_generate_impl(runtime *w, const char *sy
     int length = 0;
     if ((int)render.token_count >= w->context)
         return runtime_budget_check(w, render.token_count);
-    memcpy(w->prompt, render.tokens,
-           (size_t)render.token_count * sizeof(*w->prompt));
+    if (render.token_count)
+        memcpy(w->prompt, render.tokens, (size_t)render.token_count * sizeof(*w->prompt));
     length = (int)render.token_count;
 
     size_t last_user = SIZE_MAX;

@@ -154,7 +154,7 @@ static void cli_config_defaults(const char *root) {
     config_service_case(overrides, "/other.gguf", "/other-projector.gguf", 65536,
                         fallback, root, 0, default_socket, 3);
     char *disabled[] = {"xenolith", "serve", "/other.gguf", "--no-config", NULL};
-    config_service_case(disabled, "/other.gguf", NULL, XE_CONTEXT_DEFAULT,
+    config_service_case(disabled, "/other.gguf", NULL, 0,
                         fallback, NULL, KVSTORE_DEFAULT_BUDGET, default_socket, 0);
     /* A service option value that looks like a selector stays literal. */
     char *literal[] = {"xenolith", "wire", "--cache", "--no-config", NULL};

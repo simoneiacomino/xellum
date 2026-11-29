@@ -81,6 +81,8 @@ struct profile {
     uint8_t level_phase[PROFILE_MAX_DEPTH];
     int depth;
     char detok[PROFILE_DETOK_MAX];
+    uint8_t partial[4];
+    size_t partial_length;
 };
 
 static const char *profile_piece(int32_t id) {
@@ -124,6 +126,7 @@ static profile_status prof_create(profile **out, const xe_engine *engine) {
 profile_status profile_open(profile **out, const xe_engine *engine) {
     if (!out || !engine) return PROFILE_INVALID_ARGUMENT;
     *out = NULL;
+    if (xe_engine_is_mellum(engine)) return profile_open_mellum_chat(out, engine);
     static const struct {
         const char *piece;
         int32_t id;
@@ -690,7 +693,7 @@ static profile_status prof_prefix(profile *p, uint32_t turn) {
     case PROFILE_TURN_BARE:
         return prof_run_text(p, "\n") ? PROFILE_OK : PROFILE_NOMEM;
     case PROFILE_TURN_OPEN:
-        if (!prof_marker(p, PROFILE_ID_TURN_END) ||
+        if (!prof_marker(p, xe_eot_id(p->engine)) ||
             !prof_run_text(p, "\n"))
             return PROFILE_NOMEM;
         return PROFILE_OK;
@@ -729,16 +732,14 @@ profile_status profile_render_user(profile *p, const char *text,
                                    uint32_t turn, profile_render *out) {
     if (!p || !out || !text) return PROFILE_INVALID_ARGUMENT;
     prof_begin(p);
+    profile_status status = prof_prefix(p, turn);
+    if (status != PROFILE_OK) return status;
     if (p->mellum) {
-        if (turn == PROFILE_TURN_OPEN && !prof_marker(p, PROFILE_MELLUM_END)) return PROFILE_NOMEM;
-        if (turn != PROFILE_TURN_PADDED && !prof_run_text(p, "\n")) return PROFILE_NOMEM;
         if (!prof_marker(p, PROFILE_MELLUM_START) || !prof_run_text(p, "user\n") ||
             !prof_run_text(p, text) || !prof_marker(p, PROFILE_MELLUM_END) ||
             !prof_run_text(p, "\n")) return PROFILE_NOMEM;
         return prof_finish(p, out);
     }
-    profile_status status = prof_prefix(p, turn);
-    if (status != PROFILE_OK) return status;
     const char *begin;
     size_t length;
     prof_trim(text, &begin, &length);
@@ -754,7 +755,7 @@ profile_status profile_render_user(profile *p, const char *text,
 profile_status profile_render_tool_result(profile *p, const char *name,
                                           const char *value,
                                           profile_render *out) {
-    if (!p || !out || !name || !value) return PROFILE_INVALID_ARGUMENT;
+    if (!p || !out || !name || !value || p->mellum) return PROFILE_INVALID_ARGUMENT;
     prof_begin(p);
     if (!prof_marker(p, PROFILE_ID_RESPONSE_BEGIN) ||
         !prof_run_text(p, "response:") ||
@@ -769,7 +770,7 @@ profile_status profile_render_tool_result(profile *p, const char *name,
 
 profile_status profile_render_tool_image(profile *p,const char *name,const char *text,
                                          uint32_t rows,profile_render *out,uint32_t *offset) {
-    if(!p||!name||!text||!out||!offset||rows<1||rows>XE_VISUAL_MAX)return PROFILE_INVALID_ARGUMENT;
+    if(!p||!name||!text||!out||!offset||p->mellum||rows<1||rows>XE_VISUAL_MAX)return PROFILE_INVALID_ARGUMENT;
     prof_begin(p);
     if(!prof_marker(p,PROFILE_ID_RESPONSE_BEGIN)||!prof_run_text(p,"response:")||
        !prof_run_text(p,name)||!prof_run_text(p,"{value:")||!prof_quoted(p,text,strlen(text))||
@@ -784,8 +785,8 @@ profile_status profile_render_tool_image(profile *p,const char *name,const char 
 static profile_status prof_model_open(profile *p, uint32_t turn) {
     profile_status status = prof_prefix(p, turn);
     if (status != PROFILE_OK) return status;
-    if (!prof_marker(p, PROFILE_ID_TURN_BEGIN) ||
-        !prof_run_text(p, "model\n"))
+    if (!prof_marker(p, p->mellum ? PROFILE_MELLUM_START : PROFILE_ID_TURN_BEGIN) ||
+        !prof_run_text(p, p->mellum ? "assistant\n" : "model\n"))
         return PROFILE_NOMEM;
     return PROFILE_OK;
 }
@@ -803,6 +804,18 @@ profile_status profile_render_assistant(profile *p, const char *reasoning,
     if (turn != PROFILE_TURN_OPEN) {
         profile_status status = prof_model_open(p, turn);
         if (status != PROFILE_OK) return status;
+    }
+    if (p->mellum) {
+        if (call_count || reasoning) return PROFILE_INVALID_ARGUMENT;
+        const char *end_think;
+        while (text && (end_think = strstr(text, "</think>")) != NULL) {
+            text = end_think + sizeof "</think>" - 1;
+            text += strspn(text, "\n");
+        }
+        if ((text && !prof_run_text(p, text)) ||
+            (turn_complete && !prof_marker(p, PROFILE_MELLUM_END)))
+            return PROFILE_NOMEM;
+        return prof_finish(p, out);
     }
     if (reasoning) {
         const char *begin;
@@ -855,16 +868,12 @@ profile_status profile_render_reply_open(profile *p, uint32_t turn,
                                          profile_render *out) {
     if (!p || !out) return PROFILE_INVALID_ARGUMENT;
     prof_begin(p);
-    if (p->mellum) {
-        if (thinking || after_tool) return PROFILE_INVALID_ARGUMENT;
-        if (!prof_marker(p, PROFILE_MELLUM_START) || !prof_run_text(p, "assistant\n"))
-            return PROFILE_NOMEM;
-        return prof_finish(p, out);
-    }
+    if (p->mellum && (thinking || after_tool)) return PROFILE_INVALID_ARGUMENT;
     if (turn != PROFILE_TURN_OPEN) {
         profile_status status = prof_model_open(p, turn);
         if (status != PROFILE_OK) return status;
     }
+    if (p->mellum) return prof_finish(p, out);
     if ((!thinking && turn != PROFILE_TURN_OPEN) ||
         (thinking && after_tool)) {
         if (!prof_marker(p, PROFILE_ID_CHANNEL_BEGIN) ||
@@ -880,6 +889,7 @@ void profile_parser_reset(profile *p, int reasoning_open) {
     p->state = reasoning_open ? PROFILE_PS_THOUGHT : PROFILE_PS_CONTENT;
     p->in_string = 0;
     p->calls_done = 0;
+    p->partial_length = 0;
     p->scan_length = 0;
     p->name_length = 0;
     p->depth = 0;
@@ -1110,6 +1120,46 @@ static profile_status prof_stop(profile *p, profile_parse_event *out,
     return PROFILE_OK;
 }
 
+/* GPT-2 byte pieces can split one Unicode character across several tokens.
+ * Emit complete characters so each text_delta is a valid JSON string. */
+static profile_status prof_mellum_text(profile *p, int32_t token, profile_parse_event *out) {
+    uint8_t bytes[PROFILE_DETOK_MAX + sizeof p->partial];
+    size_t length = p->partial_length;
+    memcpy(bytes, p->partial, length);
+    length += xe_detokenize(p->engine, token, (char *)bytes + length, PROFILE_DETOK_MAX);
+    p->partial_length = 0;
+    p->scan_length = 0;
+    for (size_t i = 0; i < length;) {
+        uint8_t c = bytes[i];
+        size_t width = c < 0x80 ? 1 : c >= 0xc2 && c <= 0xdf ? 2 :
+                       c >= 0xe0 && c <= 0xef ? 3 : c >= 0xf0 && c <= 0xf4 ? 4 : 0;
+        size_t n = 1;
+        while (n < width && i + n < length) {
+            uint8_t next = bytes[i + n];
+            if ((next & 0xc0) != 0x80 ||
+                (n == 1 && ((c == 0xe0 && next < 0xa0) || (c == 0xed && next >= 0xa0) ||
+                            (c == 0xf0 && next < 0x90) || (c == 0xf4 && next >= 0x90))))
+                break;
+            n++;
+        }
+        if (width > n && i + n == length) {
+            memcpy(p->partial, bytes + i, n);
+            p->partial_length = n;
+            break;
+        }
+        if (width == n && c) {
+            if (!prof_scan_put(p, (const char *)bytes + i, n)) return PROFILE_NOMEM;
+        } else if (!prof_scan_put(p, "\xef\xbf\xbd", 3)) return PROFILE_NOMEM;
+        i += n;
+    }
+    if (p->scan_length) {
+        out->kind = PROFILE_PARSE_TEXT;
+        out->text = (const uint8_t *)p->scan;
+        out->text_length = p->scan_length;
+    }
+    return PROFILE_OK;
+}
+
 profile_status profile_parser_feed(profile *p, int32_t token,
                                    profile_parse_event *out) {
     if (!p || !out) return PROFILE_INVALID_ARGUMENT;
@@ -1118,6 +1168,11 @@ profile_status profile_parser_feed(profile *p, int32_t token,
     out->include_token = 1;
     if (p->state == PROFILE_PS_DONE) return PROFILE_INVALID_ARGUMENT;
 
+    if (p->mellum) {
+        if (token == PROFILE_MELLUM_END)
+            return prof_stop(p, out, PROFILE_STOP_EOT, 1);
+        return prof_mellum_text(p, token, out);
+    }
     if (token == PROFILE_ID_TURN_END)
         return prof_stop(p, out, PROFILE_STOP_EOT, 1);
     if (token == PROFILE_ID_EOS)

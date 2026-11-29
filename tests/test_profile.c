@@ -106,7 +106,7 @@ static void collect(profile *p, const sequence *seq, collected *out) {
 
 static int check_mellum_chat(xe_engine *e) {
     profile *p = NULL;
-    CHECK(profile_open_mellum_chat(&p, e) == PROFILE_OK);
+    CHECK(profile_open(&p, e) == PROFILE_OK);
     if (!p) return 1;
     profile_render render;
     CHECK(profile_render_system(p, NULL, NULL, 0, 0, &render) == PROFILE_OK);
@@ -124,6 +124,27 @@ static int check_mellum_chat(xe_engine *e) {
     check_render(&render, "\n<|im_start|>user\n  E poi?<|im_end|>\n", __LINE__);
     CHECK(profile_render_user(p, "  E poi?", PROFILE_TURN_OPEN, &render) == PROFILE_OK);
     check_render(&render, "<|im_end|>\n<|im_start|>user\n  E poi?<|im_end|>\n", __LINE__);
+    CHECK(profile_render_assistant(p, NULL, 1, "hidden</think>\n  SAFE", NULL, 0,
+                                   PROFILE_TURN_PADDED, 1, &render) == PROFILE_OK);
+    check_render(&render, "<|im_start|>assistant\n  SAFE<|im_end|>", __LINE__);
+    CHECK(profile_render_reply_open(p, PROFILE_TURN_OPEN, 0, 0, &render) == PROFILE_OK);
+    CHECK(render.token_count == 0 && render.render_length == 0);
+
+    sequence tokens = {0};
+    seq_text(e, &tokens, "!,0123 🚀");
+    seq_id(&tokens, xe_eot_id(e));
+    collected stream;
+    collect(p, &tokens, &stream);
+    CHECK(stream.stopped && stream.stop_reason == PROFILE_STOP_EOT && stream.include_token);
+    CHECK(strcmp(stream.text, "!,0123 🚀") == 0 && !stream.starts && !stream.ends);
+    /* One space and a four-byte emoji span three GPT-2 tokens. */
+    profile_parse_event event;
+    profile_parser_reset(p, 0);
+    CHECK(profile_parser_feed(p, 16121, &event) == PROFILE_OK && event.kind == PROFILE_PARSE_TEXT);
+    CHECK(event.text_length == 1 && event.text[0] == ' ');
+    CHECK(profile_parser_feed(p, 283, &event) == PROFILE_OK && event.kind == PROFILE_PARSE_NONE);
+    CHECK(profile_parser_feed(p, 257, &event) == PROFILE_OK && event.kind == PROFILE_PARSE_TEXT);
+    CHECK(event.text_length == strlen("🚀") && !memcmp(event.text, "🚀", event.text_length));
     profile_close(p);
     xe_engine_close(e);
     return failures != 0;

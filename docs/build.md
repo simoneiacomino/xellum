@@ -78,3 +78,13 @@ plane, adding about 0.86 GiB to the expert weights on Iris Xe. Down projections
 use 17 bytes per block of 32 weights. CPU decode and GPU prefill share these weights.
 Mellum defaults to an 8192-token context. Set `--ctx` to select a different
 capacity up to 131072 tokens.
+
+To serve the same checkpoint over the Xenolith protocol:
+
+```sh
+./xenolith serve "models/$model" --no-config --cache-budget 0 --socket "$XDG_RUNTIME_DIR/xellum.sock"
+```
+
+Use `./xenolith wire "models/$model" --no-config` for JSON-lines over
+standard input and output. Both commands default to 8192 tokens. See the
+[protocol capabilities and classification example](protocol.md#discover-the-service).

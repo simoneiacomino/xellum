@@ -193,6 +193,27 @@ int main(int argc, char **argv) {
     CHECK(runtime_describe(w, &info) == RUNTIME_OK);
     CHECK(info.context_window == context);
 
+    if (xe_engine_is_mellum(e)) {
+        runtime_message user = {.kind = RUNTIME_MESSAGE_USER, .text = "Reply with just the word SAFE."};
+        runtime_gen_params greedy = {.temperature = 0, .max_tokens = 20};
+        run_result durable, ephemeral;
+        conversation_id id;
+        CHECK(runtime_session_create(w, NULL, NULL, 0, &id, NULL) == RUNTIME_OK);
+        CHECK(runtime_append(w, &user, NULL) == RUNTIME_OK);
+        CHECK(runtime_generate(w, &greedy) == RUNTIME_OK);
+        run_generation(w, &durable, 0);
+        CHECK(!durable.error && durable.stop == RUNTIME_STOP_STOP && durable.text_length);
+        CHECK(durable.marker != RUNTIME_MARKER_NONE);
+        CHECK(runtime_ephemeral_generate(w, NULL, NULL, 0, &user, 1, &greedy) == RUNTIME_OK);
+        run_generation(w, &ephemeral, 0);
+        CHECK(!ephemeral.error && ephemeral.stop == RUNTIME_STOP_STOP);
+        CHECK(ephemeral.marker == RUNTIME_MARKER_NONE && !strcmp(ephemeral.text, durable.text));
+        CHECK(runtime_session_delete(w, &id) == RUNTIME_OK);
+        runtime_close(w);
+        xe_engine_close(e);
+        return failures != 0;
+    }
+
     profile_tool weather = {
         "get_weather",
         "Get the current weather for a city.",

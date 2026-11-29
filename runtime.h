@@ -32,6 +32,7 @@ typedef struct {
     int kvstore;            /* 1 when the snapshot store opened */
     int reasoning;
     int vision;
+    int tools;
 } runtime_info;
 
 /* Why a checkpoint did not save. Checkpoints are never fatal (the

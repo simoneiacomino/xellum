@@ -47,6 +47,29 @@ int main(int argc, char **argv) {
     runtime_info info;
     CHECK(runtime_describe(w, &info) == RUNTIME_OK);
     CHECK(info.context_window == xe_context_size(e));
+    if (xe_engine_is_mellum(e)) {
+        CHECK(strcmp(info.model, "Mellum2.1-12B-A2.5B-Instruct") == 0);
+        CHECK(!info.tools && !info.reasoning && !info.vision && !info.kvstore);
+        conversation_id id;
+        runtime_open_report report;
+        CHECK(runtime_session_create(w, NULL, NULL, 0, &id, NULL) == RUNTIME_OK);
+        runtime_message messages[] = {
+            {.kind = RUNTIME_MESSAGE_USER, .text = "Question"},
+            {.kind = RUNTIME_MESSAGE_ASSISTANT, .text = "Answer"},
+        };
+        CHECK(runtime_rebuild(w, NULL, NULL, 0, messages, 2, NULL) == RUNTIME_OK);
+        runtime_gen_params thinking = {.reasoning_set = 1, .reasoning_effort = CONVERSATION_REASONING_LOW};
+        CHECK_FAIL(runtime_generate(w, &thinking), RUNTIME_INVALID_ARGUMENT);
+        runtime_close(w);
+        CHECK(runtime_open(&w, e, state_dir, cache_dir) == RUNTIME_OK);
+        CHECK(runtime_session_open(w, &id, &report) == RUNTIME_OK);
+        CHECK(!report.turn_open && !report.zero_prefill && runtime_history_count(w) == 3);
+        CHECK(runtime_append(w, &messages[0], NULL) == RUNTIME_OK);
+        CHECK(runtime_session_delete(w, &id) == RUNTIME_OK);
+        runtime_close(w);
+        xe_engine_close(e);
+        return failures != 0;
+    }
     CHECK(strcmp(info.model, "gemma-4-26B-A4B-it-qat") == 0);
     CHECK(info.kvstore == 1);
     CHECK(info.reasoning == 1);

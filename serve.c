@@ -949,7 +949,11 @@ static int serve_dispatch(serve *s, serve_conn *c,
         if(s->protocol==2)json_raw(out,",\"vision\":{\"formats\":[\"png\",\"jpeg\"],\"budgets\":[70,140,280,560,1120],\"default_budget\":280,\"max_bytes\":50331648,\"max_context_media_bytes\":268435456,\"media_refs\":true}");
         json_raw(out, ",\"kvstore\":");
         json_raw(out, info.kvstore ? "true" : "false");
-        json_raw(out, ",\"reasoning\":{\"efforts\":[\"low\","
+        json_raw(out, ",\"tools\":");
+        json_raw(out, info.tools ? "true" : "false");
+        if (!info.reasoning)
+            json_raw(out, ",\"reasoning\":{\"efforts\":[],\"history\":[],\"budget_tokens\":false}");
+        else json_raw(out, ",\"reasoning\":{\"efforts\":[\"low\","
                       "\"medium\",\"high\",\"max\"],\"history\":["
                       "\"discard\",\"preserve_tool_calls\"],"
                       "\"budget_tokens\":true}");

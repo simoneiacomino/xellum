@@ -77,11 +77,23 @@ Send `{"op":"describe"}` first. The reply contains:
 | `max_output` | Advertised output limit. Available context can impose a lower limit. |
 | `max_frame` | Maximum frame size in bytes. |
 | `kvstore` | Whether the snapshot store is available in this process. |
+| `tools` | Whether the model profile supports structured tool calls. |
 | `reasoning` | Supported `efforts`, `history` modes and boolean `budget_tokens` support. |
 
-The current reasoning capabilities are efforts `low`, `medium`, `high`, `max`;
-history modes `discard`, `preserve_tool_calls`; and support for explicit budgets.
-Read these capabilities rather than deriving them from the model name.
+Gemma advertises reasoning efforts `low`, `medium`, `high` and `max`,
+both history modes and explicit budgets. Mellum 2.1 Instruct serves text on
+protocol 1. It reports `tools: false`, empty reasoning arrays and
+`budget_tokens: false`. Omit reasoning or send `"reasoning":false`.
+Mellum stores durable transcripts under `STATE/mellum/sessions`. Reopening
+a session after restart replays its tokens. Disk KV snapshots are disabled.
+
+For an independent classification, send one frame to a running Mellum service:
+
+```json
+{"op":"ephemeral","system":"Classify the example. Reply SAFE or SECRET.","messages":[{"role":"user","text":"Public function name: format_date"}],"temperature":0,"max_tokens":16}
+```
+
+Read `text_delta.text` through the terminal `done` or `error` event.
 
 ## A conversation
 

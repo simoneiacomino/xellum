@@ -172,7 +172,7 @@ client-specific model, context and projector variables are not engine CLI option
 
 | Option | Values | Default |
 |---|---|---|
-| `--ctx N` | Decimal integer, 64–262144 | 262144 for text; 65536 with image input or `--mmproj` |
+| `--ctx N` | Decimal integer, 64–262144 for Gemma or 64–131072 for Mellum | 262144 for Gemma text, 8192 for Mellum text, 65536 with image input or `--mmproj` |
 | `--workers N\|auto` | Positive decimal integer or `auto` | Automatic selection, subject to environment fallback below |
 | `--cpu-list id,id,...` | Ordered decimal logical CPU IDs; no spaces or ranges | Selected by the engine |
 

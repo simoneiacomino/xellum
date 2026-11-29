@@ -857,7 +857,7 @@ static int cmd_chat(const char *model, int argc, char **argv) {
 
     profile *pf = NULL;
     int mellum = xe_engine_is_mellum(e);
-    profile_status opened = mellum ? profile_open_mellum_chat(&pf, e) : profile_open(&pf, e);
+    profile_status opened = profile_open(&pf, e);
     if (opened != PROFILE_OK) {
         fprintf(stderr, "xenolith: chat: model profile mismatch\n");
         exit(1);
@@ -1381,7 +1381,7 @@ static int cmd_wire(const char *model, int argc, char **argv) {
     if(mmproj&&context!=65536&&context!=131072){fprintf(stderr,"xenolith: vision requires --ctx 65536 or 131072\n");return 1;}
     char state_dir[4096];
     cli_state_dir(state_option, state_dir, sizeof state_dir);
-    cli_cpu_finish(&cpu, context);
+    cli_cpu_finish(&cpu, context_seen || mmproj ? context : 0);
     cli_lock(NULL);
 
     xe_engine *e = (cache_budget || mmproj) ? xe_engine_open_cached_with_options(model, &cpu.options)
@@ -1459,7 +1459,7 @@ static int cmd_serve(const char *model, int argc, char **argv) {
                 socket_path, strerror(errno));
         return 1;
     }
-    cli_cpu_finish(&cpu, context);
+    cli_cpu_finish(&cpu, context_seen || mmproj ? context : 0);
     cli_lock(socket_path);
 
     xe_engine *e = (cache_budget || mmproj) ? xe_engine_open_cached_with_options(model, &cpu.options)
